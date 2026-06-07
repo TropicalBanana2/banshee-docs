@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — Multibox (Sockets / Alts)</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="multibox">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>Multibox (Sockets / Alts)</h1>
+        <span class="subtitle"><code>class Alt</code> — extra characters spawned inside your own browser tab, each driving its own WebSocket connection and its own copy of the bot tick loop.</span>
+
+        <p>
+          Banshee calls its in-browser multibox characters <strong>Alts</strong> (the code and chat commands also call
+          them <em>Sockets</em> — hence <code>window.sockets</code>, <code>socketsByUid</code>, <code>!send</code>).
+          Don't confuse them with <a href="sessions.html">Sessions</a>: an Alt is a second (third, fourth, …)
+          <code>WebSocket</code> opened from <em>your own page</em> to the same zombs.io server, wrapped in a
+          purpose-built class that re-implements just enough of the game client to log in, join your party, and run a
+          slimmed-down copy of the automations from <a href="userscript.html">the main script</a>. Close the tab and
+          every Alt disappears with it — for bots that survive a closed browser, see
+          <a href="sessions.html">Session Saver</a>.
+        </p>
+
+        <span class="pill accent">class Alt — script.js:4461</span>
+        <span class="pill">spawned with <code>new Alt()</code></span>
+        <span class="pill">key bind <span class="kbd">L</span> · command <code>!send</code></span>
+
+        <h2 id="constructor">Constructor — a second client in one object</h2>
+        <p>
+          Each <code>Alt</code> opens its own <code>WebSocket</code> straight to
+          <code>game.network.connectionOptions.host</code> (the same server your main character is on), gets its own
+          <code>codec</code> instance off <code>game.networkType</code>, and tracks its own entity map, harvester map,
+          inventory, and AHRC tick table — a private copy of the same <code>harvesterTicks</code> schedule documented on
+          the <a href="userscript.html#ahrc">AHRC page</a>. The random <code>wid</code> ("WASM id") is how the
+          <a href="architecture.html#anti-bot">Socket Server</a> keeps each Alt's anti-bot solver state separate:
+        </p>
+
+        <span class="code-label">script.js — Alt constructor &amp; outbound packets</span>
+        <pre><code class="language-javascript">class Alt {
+    constructor() {
+        this.ws = new WebSocket(`wss://${game.network.connectionOptions.host}`);
+        this.ws.binaryType = "arraybuffer";
+        this.ws.onmessage = this.onMessage.bind(this);
+        this.ws.onclose = this.onClose.bind(this);
+        this.codec = new game.networkType().codec;
+        this.codec.isAlt = true;
+        this.entity = new Map();
+        this.harvesters = new Map();
+        this.mousePs = ban.mousePs;
+        this.timeout1Ticks = 0;
+        this.timeout2Ticks = 0;
+        this.timeout3Ticks = 0;
+        this.hitTicks = 0;
+        this.inventory = {};
+        this.harvesterTicks = [
+            { tick: 0, resetTick: 31, deposit: 0.4, tier: 1 },
+            { tick: 0, resetTick: 29, deposit: 0.6, tier: 2 },
+            // … tiers 3-8, identical schedule to the main script's AHRC table
+        ];
+        this.id = ++ban.counts;
+        this.wid = Math.round(Math.random() * 10 ** 16);
+    }
+    sendPacket(event, data) {
+        if (this.ws &amp;&amp; this.ws.readyState === 1) {
+            this.ws.send(new Uint8Array(this.codec.encode(event, data)));
+        }
+    }
+}</code></pre>
+
+        <p>
+          On creation, every live Alt is registered in two global maps that the rest of <code>script.js</code> reads
+          from constantly: <code>window.sockets</code> (keyed by <code>this.id</code>, an incrementing counter) and,
+          once it's actually in the world, <code>window.socketsByUid</code> (keyed by its in-game player <code>uid</code>,
+          used so the main script's <code>autoaim</code>/<code>autofollow</code> logic can skip targeting your own alts).
+        </p>
+
+        <h2 id="onmessage">Routing the WebSocket — <code>onMessage</code></h2>
+        <p>
+          Just like the real client, every inbound frame is a binary packet whose first byte is an opcode. <code>Alt</code>
+          decodes it with its own codec and switches on that byte — entity updates (0), world entry (4),
+          the anti-bot blend-field challenge (5 and 10), and RPC responses (9):
+        </p>
+
+        <span class="code-label">script.js — Alt.onMessage</span>
+        <pre><code class="language-javascript">async onMessage(msg) {
+    const opcode = new Uint8Array(msg.data)[0];
+    const m = new Uint8Array(msg.data);
+    let data;
+    try {
+        data = this.codec.decode(msg.data);
+    } catch (e) { };
+    switch (opcode) {
+        case 0:
+            this.onEntityUpdate(data);
+            break;
+        case 4:
+            this.onEnterWorld(data);
+            break;
+        case 5:
+            sockets[this.id] = this;
+            for (let num = 0; num &lt; Object.keys(socketServers).length; num++) {
+                if (!this.isMade) {
+                    this.isMade = true;
+                    socketServers[num].alts[this.wid] = true;
+                    this.serverNum = [ban.connect(num)];
+                    const wasmmoduleMessage = `createModule ${this.wid}`;
+                    if (socketServers[this.serverNum].socket.readyState === 1) {
+                        socketServers[this.serverNum].socket.sendMessage(wasmmoduleMessage);
+                    } else {
+                        ban.messagesToSend.push(wasmmoduleMessage);
+                    }
+                }
+            }
+            if (this.serverNum) {
+                const opcode5Message = `decodeOpcode5 ${this.wid} ${m} ${game.network.connectionOptions.hostname} ${ban.altName}`;
+                if (socketServers[this.serverNum].socket.readyState === 1) {
+                    socketServers[this.serverNum].socket.sendMessage(opcode5Message);
+                } else {
+                    ban.messagesToSend.push(opcode5Message);
+                }
+            } else {
+                this.ws.send(0);
+            }
+            break;
+        case 9:
+            this.onRpc(data);
+            break;
+        case 10:
+            const opcode10Message = `decodeOpcode10 ${this.wid} ${m}`;
+            if (socketServers[this.serverNum].socket.readyState === 1) {
+                socketServers[this.serverNum].socket.sendMessage(opcode10Message);
+            } else {
+                ban.messagesToSend.push(opcode10Message);
+            }
+            break;
+    }
+}</code></pre>
+
+        <div class="note">
+          <p>
+            <strong>Opcode 5/10 — outsourcing the anti-bot puzzle.</strong> The zombs.io server sends every connecting
+            client a "blend field" challenge (opcode 5) it must answer correctly to be allowed past the loading screen,
+            and a follow-up (opcode 10) partway through the session. A real browser solves this with a WASM module baked
+            into the official client; <code>Alt</code> doesn't embed that module itself — it forwards the raw challenge
+            bytes (<code>m</code>), the connection hostname, and the alt's display name to the
+            <a href="sockets-server.html">Socket Server</a> over a control WebSocket as a plain text command
+            (<code>decodeOpcode5 &lt;wid&gt; &lt;bytes&gt; &lt;hostname&gt; &lt;name&gt;</code>), which runs the same
+            <code>wasmmodule()</code> shim documented on the <a href="architecture.html#anti-bot">architecture page</a>
+            and relays the answer back. This is exactly why a separate Socket Server process exists: solving the
+            challenge per-alt in the page thread would be slow and would multiply the WASM memory footprint by the
+            number of alts open.
+          </p>
+        </div>
+
+        <h2 id="enterworld">Entering the world — <code>onEnterWorld</code></h2>
+        <p>
+          Once the server admits the connection (<code>data.allowed</code>), the Alt marks itself as a real player,
+          registers in <code>socketsByUid</code>, and immediately fires off a fixed bring-up sequence: face a direction,
+          join your party by share key, then buy <em>and</em> equip <code>HatHorns</code>, <code>PetCARL</code>, and
+          <code>PetMiner</code> — the same starter loadout <a href="userscript.html#pets">PetCARL</a> reasoning applies
+          to here, since every alt benefits from the same passive resource trickle:
+        </p>
+
+        <span class="code-label">script.js — Alt.onEnterWorld (bring-up sequence)</span>
+        <pre><code class="language-javascript">onEnterWorld(data) {
+    ban.players = data.players;
+    if (data.allowed) {
+        this.myPlayer = true;
+        this.uid = data.uid;
+        if (this.enterworld2) this.ws.send(this.enterworld2);
+        socketsByUid[this.uid] = { id: this.id, x: 0, y: 0 };
+        this.sendPacket(3, { mouseMoved: 15 });
+        this.sendPacket(9, { name: "JoinPartyByShareKey", partyShareKey: game.ui.playerPartyShareKey });
+        this.sendPacket(9, { name: "BuyItem", itemName: "HatHorns", tier: 1 });
+        this.sendPacket(9, { name: "BuyItem", itemName: "PetCARL", tier: 1 });
+        this.sendPacket(9, { name: "BuyItem", itemName: "PetMiner", tier: 1 });
+        this.sendPacket(9, { name: "EquipItem", itemName: "PetCARL", tier: 1 });
+        this.sendPacket(9, { name: "EquipItem", itemName: "PetMiner", tier: 1 });
+        this.sendPacket(3, { up: 1 });
+        if (typeof partyInfo !== "undefined") {
+            game.ui.components.Map.onPartyMembersUpdate(partyInfo);
+        }
+        game.ui.components.Map.onPartyMembersUpdate(ban.partyInfoAlt);
+    } else {
+        this.ws.send(0);
+    }
+    game.ui.components.PopupOverlay.showHint(`${ban.players === 1 ? "1 player" : `${ban.players} players`} | ${Object.keys(socketsByUid).length === 1 ? "1 socket" : `${Object.keys(socketsByUid).length} sockets`}`);
+}</code></pre>
+        <p>
+          That hint popup and the <code>document.title</code> rewrite (<code>BAN_TAB - players, sockets</code> /
+          <code>BAN_SESSION #id - players, sockets</code>) are how Banshee gives you an at-a-glance headcount across
+          every tab and session without opening the menu — useful when you're juggling a dozen alts across multiple
+          browser windows.
+        </p>
+
+        <h2 id="tick-loop">The Alt's own tick loop — <code>onEntityUpdate</code></h2>
+        <p>
+          Every entity-update packet (opcode 0) drives a miniature copy of the main script's automation tick — the same
+          shape as the <code>Bot</code> tick loop on <a href="sessions.html#tick-loop">Session Saver</a>, just scoped to
+          the toggles that make sense for a follower character. After it finds and caches its own player entity, it
+          recomputes its aim from the shared <code>ban.mousePs</code> cursor position (unless
+          <code>positionlock</code> is on, in which case the alt keeps its own independent <code>mousePs</code>):
+        </p>
+
+        <span class="code-label">script.js — Alt.onEntityUpdate (aiming &amp; movement)</span>
+        <pre><code class="language-javascript">this.myPlayer = this.entity.get(this.uid);
+if (!this.myPlayer) return;
+socketsByUid[this.uid] = { id: this.id, x: this.myPlayer.position.x, y: this.myPlayer.position.y };
+if (!ban.scripts.positionlock &amp;&amp; !this.isLocked) {
+    this.mousePs = ban.mousePs;
+}
+this.aimingYaw = Math.floor((Math.atan2(this.mousePs.y - this.myPlayer.position.y, this.mousePs.x - this.myPlayer.position.x) * 180 / Math.PI + 450) % 360) || 0;
+this.sendPacket(3, { mouseMoved: this.aimingYaw });
+if (ban.scripts.mousemove &amp;&amp; !this.isFrozen) {
+    const x = (Math.round(((Math.atan2(this.mousePs.y - this.myPlayer.position.y, this.mousePs.x - this.myPlayer.position.x) * 180 / Math.PI + 450) % 360) / 45) * 45) % 360;
+    let movementPacket;
+    if (!ban.scatter &amp;&amp; !this.scatter) {
+        movementPacket = { up: (x === 0 || x === 45 || x === 315) ? 1 : 0, down: (x === 135 || x === 180 || x === 225) ? 1 : 0, right: (x === 45 || x === 90 || x === 135) ? 1 : 0, left: (x === 225 || x === 270 || x === 315) ? 1 : 0 };
+    } else {
+        movementPacket = this.justDied
+            ? { up: 1, down: 0, right: 0, left: 1 }
+            : { down: (x === 0 || x === 45 || x === 315) ? 1 : 0, up: (x === 135 || x === 180 || x === 225) ? 1 : 0, left: (x === 45 || x === 90 || x === 135) ? 1 : 0, right: (x === 225 || x === 270 || x === 315) ? 1 : 0 };
+    }
+    this.sendPacket(3, movementPacket);
+}</code></pre>
+        <p>
+          <code>mousemove</code> is what makes a pile of alts actually <em>walk</em> toward your cursor instead of
+          standing still — it snaps the angle to 8 compass directions and turns that into a WASD-style input packet.
+          The "scatter" branch is a death-recovery behavior: when an alt dies next to a live gold stash
+          (<code>this.gs &amp;&amp; !data.response.stashDied</code>, set in <code>onRpc</code>'s <code>"Dead"</code>
+          handler below), it inverts its movement for a few ticks so respawning alts don't immediately re-cluster on
+          the same spot and block each other from re-entering the base.
+        </p>
+
+        <p>The rest of the tick is a flat list of toggle checks — each one a smaller, alt-scoped sibling of a feature documented in depth on <a href="userscript.html">the main script page</a>:</p>
+        <table>
+          <thead><tr><th>Toggle (read from <code>ban.scripts</code>)</th><th>What the Alt does</th></tr></thead>
+          <tbody>
+            <tr><td><code>autoheal</code> (and not <code>xkey</code>)</td><td>Buys/equips <code>HealthPotion</code> once health drops to ≤20%, mirroring <a href="userscript.html#autoheal">Auto Heal</a></td></tr>
+            <tr><td><code>autorevivepets</code></td><td>Keeps <code>PetRevive</code> bought and equipped while a pet is active</td></tr>
+            <tr><td><code>autobow</code></td><td>Pulses <code>{ space: 0/1 }</code> to draw and release a Bow, or holds <code>mouseDown</code> for melee weapons — the alt-side <a href="userscript.html#autobow">Auto Bow</a></td></tr>
+            <tr><td><code>autoaltjoin</code></td><td>Joins the party while a friendly gold stash (<code>this.gs</code>) exists nearby, leaves it otherwise — keeps "farmer" alts grouped only while there's something to farm</td></tr>
+            <tr><td><code>autospear</code></td><td>Leaves the party once gold or Spear tier crosses a threshold (<code>ban.requiredGold</code> / <code>ban.spearTier</code>) — used to cycle alts in and out of a Spear-upgrade rotation</td></tr>
+            <tr><td><code>chatspam</code></td><td>Sends <code>ban.chatSpamMessage</code> to Local chat every tick</td></tr>
+            <tr><td><code>xkey</code></td><td>Buys then equips a configurable weapon (<code>ban.xKeyWeapon</code>) the moment gold allows</td></tr>
+            <tr><td><code>autoshield</code> / <code>autotimeout</code> / <code>autopetpotion</code> / <code>autopetheal</code></td><td>Same gold-gated buy/equip loops as the main script's <a href="userscript.html#autotimeout">AITO</a> and pet-care toggles</td></tr>
+          </tbody>
+        </table>
+
+        <p>
+          And if <code>this.ahrc</code> is set on the individual alt, it runs the exact same deposit/collect driver
+          documented in depth on the <a href="userscript.html#ahrc">AHRC section</a> of the main script page — proof
+          that the harvester-farming logic was written once and reused verbatim across the player, the alt, and the
+          headless <code>Bot</code>:
+        </p>
+
+        <span class="code-label">script.js — Alt AHRC driver (identical shape to the main script &amp; Bot)</span>
+        <pre><code class="language-javascript">depositAhrc(tick) {
+    this.harvesters.forEach((e) => {
+        if (e.tier === tick.tier) {
+            this.sendPacket(9, { name: "AddDepositToHarvester", uid: e.uid, deposit: tick.deposit });
+        }
+    });
+}
+collectAhrc(tick) {
+    this.harvesters.forEach((e) => {
+        if (e.tier === tick.tier) {
+            this.sendPacket(9, { name: "CollectHarvester", uid: e.uid });
+        }
+    });
+}</code></pre>
+
+        <h2 id="onrpc">Reacting to RPCs — <code>onRpc</code></h2>
+        <p>
+          The same way the main script keeps a live mirror of buildings and inventory from RPC pushes, each
+          <code>Alt</code> tracks just enough state to drive its own automations: which buildings exist near it
+          (<code>LocalBuilding</code> populates <code>this.harvesters</code> and flips <code>this.gs</code> for "is
+          there a friendly gold stash"), its party share key, its inventory contents, and — notably — death:
+        </p>
+
+        <span class="code-label">script.js — Alt.onRpc ("Dead" → scatter)</span>
+        <pre><code class="language-javascript">case "Dead":
+    if (ban.scripts.autorespawn) {
+        this.sendPacket(3, { respawn: 1 });
+    }
+    if (this.gs &amp;&amp; !data.response.stashDied) {
+        this.justDied = true;
+        this.scatter = 1;
+    }
+    break;</code></pre>
+        <p>
+          That's the other half of the scatter behavior seen above: dying near a stash that's still alive sets
+          <code>scatter = 1</code>, which the tick loop counts up to 7 ticks while inverting the alt's movement, then
+          clears <code>justDied</code> — giving a respawned character a few steps of breathing room before it resumes
+          normal pathing back toward the cursor.
+        </p>
+
+        <h2 id="lifecycle">Spawning, closing, and reconnecting</h2>
+        <p>An Alt's life is bookended by three entry points, all converging on the same constructor call:</p>
+        <table>
+          <thead><tr><th>Trigger</th><th>Where</th><th>Behavior</th></tr></thead>
+          <tbody>
+            <tr><td>Key bind <span class="kbd">L</span></td><td><code>onKeyDown</code>, case <code>"KeyL"</code></td><td>Spawns one Alt — but only while you're actually in the world (<code>game.world.inWorld</code>)</td></tr>
+            <tr><td>Chat command <code>!send &lt;n&gt;</code></td><td><code>onSendRpc</code> interpreter</td><td>Spawns up to 5 Alts in one shot (<code>args[1] &gt; 5 ? 5 : args[1]</code> — a hard ceiling so a typo can't fork-bomb your tab)</td></tr>
+            <tr><td><code>autorefiller</code> + <code>dayFiller</code></td><td>Main tick loop</td><td>Spawns a fresh Alt automatically whenever it's daytime in-game and the refill cycle (<code>arfTicks === 0</code>) comes around — see the Auto Refiller writeup on the <a href="userscript.html#base">base automations page</a></td></tr>
+            <tr><td><code>autoreconnect</code></td><td><code>Alt.onClose</code></td><td>If the closing socket belonged to a real player (<code>this.myPlayer</code>) and auto-reconnect is on, immediately opens a replacement: <code>new Alt()</code></td></tr>
+          </tbody>
+        </table>
+
+        <span class="code-label">script.js — Alt.onClose (cleanup &amp; auto-reconnect)</span>
+        <pre><code class="language-javascript">onClose() {
+    delete sockets[this.id];
+    delete opcode5Ids[this.wid];
+    if (this.uid) {
+        delete socketsByUid[this.uid];
+        // … decrements ban.players, refreshes the hint popup &amp; document.title
+    }
+    const onCloseMessage = `altClosed ${this.wid}`;
+    if (this.serverNum) {
+        // … tells the Socket Server to free this alt's WASM module slot
+        if (socketServers[this.serverNum].alts[this.wid]) {
+            delete socketServers[this.serverNum].alts[this.wid];
+        }
+    }
+    if (ban.scripts.autoreconnect &amp;&amp; this.myPlayer) {
+        new Alt();
+    }
+}</code></pre>
+        <p>
+          Notice the cleanup runs <em>before</em> the spawn check — every map (<code>sockets</code>,
+          <code>opcode5Ids</code>, <code>socketsByUid</code>, the Socket Server's <code>alts</code> table) is unwound
+          first, so a long chain of disconnect → reconnect cycles never leaks stale entries that would otherwise make
+          <code>ban.players</code> or the on-screen counters drift from reality.
+        </p>
+
+        <h2 id="multibox-tab">The Multibox settings tab</h2>
+        <p>
+          The settings menu's <strong>Multibox</strong> group exposes the toggles that matter once you actually have
+          alts on screen — these gate the behaviors threaded through <code>onEntityUpdate</code> above:
+        </p>
+        <span class="code-label">script.js — tabs schema, "Multibox" group</span>
+        <pre><code class="language-javascript">{
+    title: "Multibox",
+    items: [
+        ["mousemove", "Mouse Move"],
+        ["positionlock", "Position Lock"],
+        ["wasd", "WASD"],
+        ["autofollow", "Auto Follow"]
+    ]
+}</code></pre>
+        <ul>
+          <li><strong>Mouse Move</strong> (<code>mousemove</code>) — the master switch for the WASD-style movement packets shown above; without it, alts aim at your cursor but never walk.</li>
+          <li><strong>Position Lock</strong> (<code>positionlock</code>) — freezes each alt's <code>mousePs</code> at whatever it was when the toggle flipped, so they stop following your live cursor and instead hold their current heading — handy for parking a wall of alts in a doorway.</li>
+          <li><strong>Auto Follow</strong> (<code>autofollow</code>) — feeds into the main player's own targeting logic (alongside <code>autoaim</code>) to steer toward the nearest tracked player, which alts then inherit through the shared cursor position.</li>
+        </ul>
+        <p>
+          A neighboring <strong>Tools</strong> group adds alt-aware utilities like <strong>Player Info</strong>
+          (<code>showrss</code> — overlays each alt's numeric <code>id</code> on its nameplate so you can tell them
+          apart at a glance), <strong>Score Logger</strong>, and <strong>Auto Alt Join</strong>
+          (<code>autoaltjoin</code> — the party-join/leave behavior documented above), all driven from the same
+          <code>ban.scripts</code> flag object as every other toggle in the script.
+        </p>
+
+        <footer class="page-footer">
+          See also: <a href="userscript.html">The In-Game Script</a> for the automations Alts mirror,
+          <a href="sessions.html">Session Saver</a> for the headless equivalent that survives a closed browser, and
+          <a href="sockets-server.html">Socket Server</a> for the WASM pool that gets every Alt past the anti-bot check.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>

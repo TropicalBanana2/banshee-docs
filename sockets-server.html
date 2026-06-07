@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — Socket Server</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="sockets-server">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>Socket Server</h1>
+        <span class="subtitle"><code>zombsSockets.js</code> — a 305-line WebSocket server (port 8100) that pools WASM anti-bot solver instances so a browser full of <a href="multibox.html">Alts</a> doesn't have to load a copy each.</span>
+
+        <p>
+          Every connection a Banshee client opens to zombs.io — your main player, every <a href="multibox.html">Alt</a>,
+          every headless <a href="sessions.html">Session</a> — has to pass the same anti-bot "blend field" challenge
+          (opcodes 5 and 10) using the same <code>zombs_wasm.wasm</code> module the official client embeds. Loading and
+          running that module once per character would be expensive; loading it a dozen times in one browser tab for a
+          wall of alts would be worse. The Socket Server's entire reason to exist is to be the place that loads it
+          <em>once per logical bot</em>, in a separate process, and answers challenges on request over a tiny text
+          protocol.
+        </p>
+
+        <span class="pill accent">WebSocket.Server — port 8100</span>
+        <span class="pill">maxPayload 65536</span>
+        <span class="pill">password-gated, 15s grace windows</span>
+
+        <h2 id="connection">Connecting — clientId, password, and reattachment</h2>
+        <p>
+          A new socket is provisionally registered the instant it connects (<code>ws.clientId = ++clientId</code>),
+          and immediately told its id. It has 15 seconds to send a matching <code>clientId &lt;id&gt; &lt;password&gt;</code>
+          reply or the server closes it — a short authentication window, not an open relay:
+        </p>
+        <span class="code-label">zombsSockets.js — connection bootstrap &amp; the verification window</span>
+        <pre><code class="language-javascript">wss.on("connection", (ws) => {
+    ws.clientId = ++clientId;
+    ws.actualId = ws.clientId;
+    if (!clients[ws.clientId]) {
+        clients[ws.clientId] = {};
+        setTimeout(() => {
+            if (!ws.verified) {
+                ws.close();
+            }
+        }, 15000);
+    }
+    if (!clients[ws.clientId].modules) {
+        clients[ws.clientId].modules = {};
+    }
+    ws.sendMessage(`clientId ${ws.clientId}`);
+    ws.on("message", (m) => {
+        const msg = decode(m);
+        switch (msg.split(" ")[0].replaceAll(" ", "")) {
+            case "clientId":
+                const clientId = msg.split(" ")[1];
+                const password = msg.split(" ")[2];
+                if (password === socketServerPassword) {
+                    if (ws.clientId != clientId &amp;&amp; clients[clientId]) {
+                        ws.actualId = clientId;
+                        if (!clients[ws.actualId].isActive) {
+                            clients[ws.actualId].isActive = true;
+                        }
+                    }
+                    ws.verified = true;
+                }
+                break;
+            // … createModule / decodeOpcode5 / decodeOpcode10 / altClosed / changePassword
+        }
+    });
+});</code></pre>
+        <p>
+          The <code>ws.actualId</code> branch is the interesting bit: a verified connection can claim a <em>different</em>,
+          already-known <code>clientId</code> as its real identity — letting a page reload or reconnect "rejoin" its
+          previous module pool instead of starting from scratch with an empty one. This is the same identity-recovery
+          pattern <code>ban.connect</code> relies on when a tab refreshes mid-session: the WASM modules already loaded
+          for that tab's alts don't have to be rebuilt from nothing.
+        </p>
+
+        <h2 id="protocol">The control protocol — five commands</h2>
+        <p>
+          Past the handshake, the entire surface area of the server is five short text commands — each one a single
+          line, each mapping onto the lifecycle of a pooled <code>wasmmodule()</code> instance keyed by the
+          <a href="multibox.html#constructor">Alt</a>'s random <code>wid</code>:
+        </p>
+        <span class="code-label">zombsSockets.js — createModule / decodeOpcode5 / decodeOpcode10 / altClosed</span>
+        <pre><code class="language-javascript">case "createModule":
+    if (!ws.verified) return;
+    const moduleId = msg.split(" ")[1];
+    clients[ws.actualId].modules[moduleId] = wasmmodule();
+    break;
+case "decodeOpcode5":
+    const opcode5id = msg.split(" ")[1];
+    const opcode5data = `[${msg.split(" ")[2]}]`;
+    const hostname = msg.split(" ")[3];
+    if (clients[ws.actualId].modules[opcode5id]) {
+        clients[ws.actualId].modules[opcode5id].onDecodeOpcode5(new Uint8Array(JSON.parse(opcode5data)), hostname, decodedopcode5 => {
+            ws.sendMessage(`opcode4 ${opcode5id} ${new Uint8Array(decodedopcode5[5])} ${decodedopcode5[6]}`);
+        });
+    }
+    break;
+case "decodeOpcode10":
+    const opcode10id = msg.split(" ")[1];
+    const opcode10data = `[${msg.split(" ")[2]}]`;
+    if (clients[ws.actualId].modules[opcode10id]) {
+        const module = clients[ws.actualId].modules[opcode10id].finalizeOpcode10(new Uint8Array(JSON.parse(opcode10data)));
+        ws.sendMessage(`opcode10 ${opcode10id} ${module}`);
+    }
+    break;
+case "altClosed":
+    const altId = msg.split(" ")[1];
+    if (clients[ws.actualId].modules[altId]) {
+        delete clients[ws.actualId].modules[altId];
+    }
+    gc();
+    break;</code></pre>
+        <p>
+          This is the exact other half of the exchange seen in <code>Alt.onMessage</code> on the
+          <a href="multibox.html#onmessage">multibox page</a> — the client sends
+          <code>decodeOpcode5 &lt;wid&gt; &lt;bytes&gt; &lt;hostname&gt; &lt;name&gt;</code>, and gets back
+          <code>opcode4 &lt;wid&gt; &lt;bytes&gt; &lt;bytes&gt;</code>, which the Alt forwards straight into the game
+          socket as its world-entry response. Notice the wire format itself: rather than a binary frame, the bytes are
+          serialized by template-literal-stringifying a <code>Uint8Array</code> (<code>${new Uint8Array(...)}</code>
+          → a comma-separated decimal string like <code>"5,12,200,7"</code>), then re-parsed on the other end with
+          <code>JSON.parse(`[${...}]`)</code> — a slightly unusual choice, but one that lets the whole protocol stay
+          plain text and trivially loggable, which matters when the entire point of this server is debugging a
+          finicky, version-sensitive anti-bot handshake.
+        </p>
+
+        <h2 id="cleanup">Cleanup — grace windows on both ends</h2>
+        <p>
+          <code>altClosed</code> is the clean-shutdown path (an <code>Alt</code> tells the server it's done, the module
+          is freed, <code>gc()</code> runs immediately — recall <code>setFlagsFromString("--expose_gc")</code> at the
+          top of the file exists specifically to make that call available). But browser tabs close ungracefully too,
+          so <code>onclose</code> implements a second, coarser cleanup with its own 15-second grace window before it
+          tears down an entire client's module pool:
+        </p>
+        <span class="code-label">zombsSockets.js — onclose (delayed teardown, in case of a fast reconnect)</span>
+        <pre><code class="language-javascript">ws.onclose = () => {
+    clients[ws.actualId].isActive = false;
+    setTimeout(() => {
+        if (!clients[ws.clientId].isActive) {
+            for (let i in clients[ws.clientId].modules) {
+                delete clients[ws.clientId].modules[i];
+            }
+            delete clients[ws.clientId];
+            gc();
+        }
+        if (clients[ws.actualId] &amp;&amp; !clients[ws.actualId].isActive) {
+            for (let i in clients[ws.actualId].modules) {
+                delete clients[ws.actualId].modules[i];
+            }
+            delete clients[ws.actualId];
+            gc();
+        }
+    }, 15000);
+}</code></pre>
+        <p>
+          The <code>isActive</code> flag is what makes this a <em>grace</em> window rather than an immediate teardown:
+          closing flips it to <code>false</code>, but the actual deletion is deferred 15 seconds and re-checks the flag
+          first. If the same logical client (by <code>actualId</code>) reconnects and re-verifies within that window,
+          <code>isActive</code> flips back to <code>true</code> and the scheduled cleanup becomes a no-op — so a quick
+          page refresh doesn't force every alt to redo the expensive WASM instantiation and challenge-solving dance
+          from zero. Both <code>clientId</code> <em>and</em> <code>actualId</code> pools get checked and swept
+          independently, since a reattached connection can leave the original numeric id's pool orphaned.
+        </p>
+
+        <h2 id="pool">Why pool at all — what <code>wasmmodule()</code> actually costs</h2>
+        <p>
+          Each pooled instance is a full <code>WebAssembly.instantiate</code> of <code>zombs_wasm.wasm</code> (read
+          once into <code>wasmbuffers</code> at startup and reused as the instantiation source for every module),
+          wired up with the same browser-faking import shim documented in depth on the
+          <a href="architecture.html#anti-bot">architecture page</a> — <code>cstr()</code> answering the handful of
+          fixed strings the WASM module probes for (<code>Game.currentGame.network.connected</code>,
+          <code>document.getElementById("hud").children.length</code>, and so on) with hand-picked constants that
+          satisfy the module without a real <code>window</code> or <code>document</code> ever existing:
+        </p>
+        <span class="code-label">zombsSockets.js — cstr (the same browser-faking shim as the Session Saver's copy)</span>
+        <pre><code class="language-javascript">const cstr = (str) => {
+    if (str.startsWith('typeof window === "undefined" ? 1 : 0')) return 0;
+    if (str.startsWith("typeof process !== 'undefined' ? 1 : 0")) return 0;
+    if (str.startsWith("Game.currentGame.network.connected ? 1 : 0")) return 1;
+    if (str.startsWith("Game.currentGame.network.connectionOptions.ipAddress")) return Module.hostname;
+    if (str.startsWith("Game.currentGame.world.myUid === null ? 0 : Game.currentGame.world.myUid")) return ((uid++) ? 1 : 0);
+    if (str.startsWith('document.getElementById("hud").children.length')) return 24;
+}</code></pre>
+        <p>
+          Standing this up — reading the 1-2MB <code>.wasm</code> binary, instantiating it, running its init exports,
+          and warming its internal heap — isn't free, and a serious multibox session might run a dozen or more alts
+          simultaneously. <code>clients[id].modules</code> is therefore a small per-connection registry mapping each
+          alt's <code>wid</code> to its own live <code>Module</code>, instantiated once on <code>createModule</code>
+          and reused for every subsequent <code>decodeOpcode5</code>/<code>decodeOpcode10</code> call that alt needs —
+          which is the entire performance argument for running this as a separate Node process rather than inline in
+          the page: one process, one loaded <code>.wasm</code> buffer, many cheap module instances, and a a clean place
+          to <code>gc()</code> them away the moment an alt disconnects.
+        </p>
+
+        <h2 id="changepassword">Changing the password</h2>
+        <p>
+          The last command, <code>changePassword</code>, mirrors the same pattern seen on
+          <a href="sessions.html#auth">Session Saver's <code>changehasaccess</code></a> — a verified client can rotate
+          the shared secret at runtime (capped at 50 characters), with the new value logged server-side rather than
+          persisted anywhere a casual reader of the source would find it:
+        </p>
+        <span class="code-label">zombsSockets.js — changePassword</span>
+        <pre><code class="language-javascript">case "changePassword":
+    if (!ws.verified) return;
+    const pswd = msg.split(" ")[1];
+    if (pswd &amp;&amp; pswd.length &lt;= 50 &amp;&amp; socketServerPassword !== pswd) {
+        socketServerPassword = pswd;
+        console.log(`New socket server password: ${socketServerPassword}`);
+    }
+    break;</code></pre>
+
+        <footer class="page-footer">
+          See also: <a href="architecture.html#anti-bot">Architecture — the anti-bot handshake</a> for the shared
+          <code>wasmmodule()</code>/<code>cstr</code> internals this server and the Session Saver both run, and
+          <a href="multibox.html#onmessage">Multibox — routing the WebSocket</a> for the client side of the
+          <code>decodeOpcode5</code>/<code>decodeOpcode10</code> exchange documented above.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>

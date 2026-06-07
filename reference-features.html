@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — Feature Reference</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="reference-features">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>Feature Reference</h1>
+        <span class="subtitle">Every menu control and settings toggle in Banshee's manual, sorted, with the code behind it — the 13 Session Saver controls and the 92 settings-menu functions.</span>
+
+        <p>
+          This page catalogs the two <em>menu</em> sections of <code>BansheeFunctions.txt</code> — <strong>[13] The
+          Main Menu</strong> (the homepage Session Saver control panel) and <strong>[92] The Main Functions</strong>
+          (everything in the in-game Settings menu, across the Render, Localhost, Sessions, and Statistics tabs). Each
+          entry is paired with its implementing code. For the chat-command equivalents of many of these toggles, see
+          the <a href="reference-commands.html">Command Reference</a>.
+        </p>
+
+        <div class="toc-quick">
+          <a href="#menu">[13] Session Saver menu →</a>
+          <a href="#settings">[92] Settings menu →</a>
+          <a href="#render">Render tab →</a>
+          <a href="#localhost">Localhost tab →</a>
+          <a href="#sessions-tab">Sessions tab →</a>
+          <a href="#stats">Statistics tab →</a>
+        </div>
+
+        <h2 id="menu">[13] The Main Menu — Session Saver controls</h2>
+        <p>
+          The homepage's left/right panels are a thin UI over one idea: each button calls a small handler that sends a
+          comma-delimited text message to the <a href="sessions.html">Session Saver</a> over the authenticated
+          <code>User</code> WebSocket. The handlers live in <code>client.html</code>; the receiving switch lives in
+          <code>zombsSessions.js</code> (documented on the <a href="sessions.html#control-panel">Session Saver control
+          panel</a>). Every control reads its parameters from the panel's input fields by class name:
+        </p>
+        <span class="code-label">client.html — representative panel handlers</span>
+        <pre><code class="language-javascript">const enableAutoBreakIn = () => {
+    user.sendMessage(`eabi,  ;${document.getElementsByClassName("sessionsid")[0].value},  ;${document.getElementsByClassName("sessionsessionname")[0].value},  ;${document.getElementsByClassName("sessionname")[0].value},  ;${document.getElementsByClassName("sessionpsk")[0].value}`);
+    sendSession();
+}
+const enableAutoRefiller   = () => user.sendMessage(`esrf,  ;${document.getElementsByClassName("sessionsid")[0].value}`);
+const enableAutoReconnect  = () => user.sendMessage(`earc,  ;${document.getElementsByClassName("sessionsid")[0].value}`);
+const enableAutoFarm       = () => user.sendMessage(`eafr,  ;${document.getElementsByClassName("sessionsid")[0].value}`);
+const enablePartyRefiller  = () => user.sendMessage(`eafp,  ;${document.getElementsByClassName("prfsid")[0].value}`);
+const addPartyRefillerKey  = () => {
+    user.sendMessage(`addafpsk,  ;${document.getElementsByClassName("prfpsk")[0].value},  ;${document.getElementsByClassName("prfsid")[0].value}`);
+    changeServer();
+}</code></pre>
+        <p>
+          The Session-creation and password/server controls go through dedicated <code>User</code> methods rather than
+          raw messages — these wrap the same <code>sendMessage</code> but exist as named methods because they're called
+          from several places (the big homepage Play button reuses <code>createSession</code>, for instance):
+        </p>
+        <span class="code-label">client.html — User methods backing the menu</span>
+        <pre><code class="language-javascript">createSession(sessionname, name, sid, psk) {
+    this.sendMessage(`createsession,  ;${sessionname},  ;${name},  ;${sid},  ;${psk}`);
+}
+closeSession(id)        { this.sendMessage("closesession,  ;" + id); }
+changePassword(password) { this.sendMessage(`changehasaccess,  ;${password}`); }
+reconnect(closed) {                       // used by "Change Server"
+    if (!closed) this.reconnecting = true;
+    this.disconnect();
+    this.ws = new User().ws;
+    this.ws.onopen = this.onOpen.bind(this);
+    this.ws.onmessage = this.onMessage.bind(this);
+    this.ws.onclose = this.onClose.bind(this);
+}</code></pre>
+        <table>
+          <thead><tr><th>Control</th><th>Panel</th><th>Handler → wire message</th><th>How it works</th></tr></thead>
+          <tbody>
+            <tr><td>Auto Break In</td><td>Left</td><td><code>eabi</code> / <code>dabi</code></td><td>Server re-requests a full server every 15s until it gets in; carries session name, player name, server id, PSK</td></tr>
+            <tr><td>Auto Refiller</td><td>Left</td><td><code>esrf</code> / <code>dsrf</code></td><td>Refills the server with one Session at a time when it isn't full (≤9 Sessions)</td></tr>
+            <tr><td>Auto Reconnecting</td><td>Left</td><td><code>earc</code> / <code>darc</code></td><td>Re-queues closed Sessions to reconnect every 5s (see the <a href="sessions.html#reconnect">reconnect queue</a>)</td></tr>
+            <tr><td>Auto Farm</td><td>Left</td><td><code>eafr</code> / <code>dafr</code></td><td>New Sessions farm a tree/stone — purely to dodge AFK-kick checks</td></tr>
+            <tr><td>Party Refiller Key</td><td>Left</td><td><code>addafpsk</code> / <code>removeafpsk</code></td><td>Registers/removes a 20-char PSK into <code>server.keys</code> for the party refiller to use</td></tr>
+            <tr><td>Party Refiller</td><td>Left</td><td><code>eafp</code> / <code>dafp</code></td><td>Sessions auto-rejoin the configured party when it unfills — protects bases from raiders</td></tr>
+            <tr><td>Close Session</td><td>Left</td><td><code>closesession</code></td><td><code>user.closeSession(id)</code> — closes the picked Session</td></tr>
+            <tr><td>Change Password</td><td>Left</td><td><code>changehasaccess</code></td><td>Rotates the Session Saver's <code>salt</code> (stored in <code>localStorage.salt</code>)</td></tr>
+            <tr><td>Reset Password</td><td>Left</td><td><code>changehasaccess</code></td><td>Sets the password back to the script's <code>defaultPassword</code></td></tr>
+            <tr><td>Send Session</td><td>Left</td><td><code>createsession</code></td><td><code>user.createSession(...)</code> — spawns a new headless Bot with the panel's fields</td></tr>
+            <tr><td>Change Session Name</td><td>Right</td><td><code>changesessionname</code></td><td>Renames a Session by id</td></tr>
+            <tr><td>Change Session ID</td><td>Right</td><td><code>changesessionid</code></td><td>Reorders Sessions by changing the second (display) id</td></tr>
+            <tr><td>Change Server</td><td>Right</td><td>(local) <code>reconnect()</code></td><td>Repoints the <code>User</code> socket at a different Session Saver URL (yours = Localhost, or someone else's)</td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="settings">[92] The Main Functions — the Settings menu</h2>
+        <p>
+          The in-game Settings menu is generated from a single declarative <code>tabs</code> array in
+          <code>createScriptMenu()</code>. Each tab holds sections, each section holds items, and the renderer turns
+          every item into a button whose <code>data-*</code> attributes encode how it behaves. This one data structure
+          is why the menu, the toggle system, and the Session relay all stay in sync — they're all reading the same
+          schema. The three relevant button types:
+        </p>
+        <span class="code-label">script.js — createScriptMenu: how each item becomes a button</span>
+        <pre><code class="language-javascript">${(section.items || []).map(([key, label, onCommand, offCommand]) =&gt; tab.session
+    ? `&lt;a class="btn hud-session-toggle" data-session-script="${key}" data-session-on="${onCommand}" data-session-off="${offCommand}"&gt;${label}&lt;/a&gt;`
+    : `&lt;a class="btn hud-script-toggle" data-script="${key}"&gt;${label}&lt;/a&gt;`).join("")}
+${(section.actions || []).map(([label, command]) =&gt;
+    `&lt;a class="btn hud-session-action" data-session-command="${command}"&gt;${label}&lt;/a&gt;`).join("")}</code></pre>
+        <ul>
+          <li><strong>Localhost toggle</strong> (<code>hud-script-toggle</code>, <code>data-script="key"</code>) — flips <code>this.scripts[key]</code> locally. This is the <a href="userscript.html#toggles">toggle system</a> that drives your player and Sockets.</li>
+          <li><strong>Session toggle</strong> (<code>hud-session-toggle</code>, <code>data-session-on/off</code>) — sends the same <code>e…</code>/<code>d…</code> relay codes documented in the <a href="reference-commands.html#session">Command Reference</a>, so a menu button and a chat command are literally interchangeable.</li>
+          <li><strong>Session action</strong> (<code>hud-session-action</code>, <code>data-session-command</code>) — sends a bare fire-once verb (<code>lock</code>, <code>wlock1</code>, <code>ping</code>…).</li>
+        </ul>
+
+        <h2 id="render">Render tab — Entity, Grids, Textures</h2>
+        <p>
+          The Render tab is special: instead of <code>this.scripts</code> flags, it proxies the game's own built-in
+          "FPS / walkthrough" debug buttons. <code>getRenderActions()</code> declares each toggle as a descriptor that
+          knows how to <em>find</em> the matching native button by its text, and the states are persisted to
+          <code>localStorage</code> so your render preferences survive a reload (the manual: <em>"This category saves
+          your toggles upon exiting the game."</em>):
+        </p>
+        <span class="code-label">script.js — getRenderActions: the Render-tab descriptors</span>
+        <pre><code class="language-javascript">getRenderActions() {
+    return [
+        { id: "tower-entity",     label: "Disable Tower Entity",          section: "Entity",   includes: ["Tower Entity"], excludes: ["Sprite"] },
+        { id: "projectile-entity",label: "Disable Projectile Entity",     section: "Entity",   includes: ["Projectile Entity"] },
+        { id: "zombie-sprite",    label: "Disable Zombie Sprite Entity",  section: "Entity",   includes: ["Zombie Sprite Entity"] },
+        { id: "zombie-entity",    label: "Disable Zombie Entity",         section: "Entity",   includes: ["Zombie Entity"], excludes: ["Sprite"] },
+        { id: "rendering",        label: "Stop Rendering",                section: "Entity",   includes: ["Rendering"] },
+        { id: "grid-200",         label: "Show 200x200 Grid",             section: "Grids",    includes: ["200x200 Grid"] },
+        { id: "ground",           label: "Hide Ground",                   section: "Grids",    includes: ["Ground"] },
+        { id: "grid-7",           label: "Show 7x7 Grid",                 section: "Grids",    includes: ["7x7 Grid"] },
+        { id: "stash-placement",  label: "Show Stash Placement",          section: "Grids",    includes: ["Stash Placement"] },
+        { id: "stash-range",      label: "Show Stash Range",              section: "Grids",    includes: ["Stash Range"] },
+        { id: "spawn-circle",     label: "Show Spawn Circle",             section: "Grids",    includes: ["Spawn Circle"] },
+        { id: "blocked-areas",    label: "Show Blocked Areas",            section: "Grids",    includes: ["Blocked Areas"] },
+        { id: "t6-textures",      label: "Use Blue T6 Textures",          section: "Textures", includes: ["T6 Textures"] },
+        { id: "default-zombies",  label: "Use Default Zombies",           section: "Textures", includes: ["Zombies"] }
+    ];
+}</code></pre>
+        <p>
+          When you click a Render button, <code>handleRenderAction</code> either calls a registered
+          <code>window.zombsRenderActions</code> API (Banshee's custom render hooks) or falls back to
+          <em>clicking the native game button it located by text</em>, then saves the resulting state:
+        </p>
+        <span class="code-label">script.js — handleRenderAction &amp; persistence</span>
+        <pre><code class="language-javascript">handleRenderAction(button) {
+    const actionId = button.dataset.renderAction;
+    const api = window.zombsRenderActions &amp;&amp; window.zombsRenderActions[actionId];
+    if (api &amp;&amp; api.toggle) {
+        api.toggle();
+        this.saveRenderActionState(actionId);    // → localStorage.zombsRenderStates
+        this.syncRenderButtons();
+        return;
+    }
+    const source = this.findFpsRenderButton(actionId);   // locate native button by includes/excludes text
+    if (!source) return;
+    source.click();
+    this.saveRenderActionState(actionId);
+    this.syncRenderButtons();
+}</code></pre>
+        <p>
+          <code>findFpsRenderButton</code> is the clever part: it scans the game's
+          <code>#hud-menu-FPS .hud-FPS-restart-walkthrough</code> buttons and matches the one whose text contains every
+          <code>includes</code> term and none of the <code>excludes</code> terms — which is how <code>"Tower Entity"</code>
+          and <code>"Zombie Entity"</code> avoid matching the <code>"…Sprite Entity"</code> buttons.
+        </p>
+        <table>
+          <thead><tr><th>Toggle</th><th>Section</th><th>How it works (per manual)</th></tr></thead>
+          <tbody>
+            <tr><td>Tower / Projectile / Zombie Sprite / Zombie Entity</td><td>Entity</td><td>Toggle rendering of that entity class (buildings except stash / projectiles / zombie textures / zombies as a whole)</td></tr>
+            <tr><td>Rendering</td><td>Entity</td><td>Starts/stops the engine itself — <em>"You won't disconnect when it's disabled"</em></td></tr>
+            <tr><td>200x200 Grid</td><td>Grids</td><td>Tower-grouping grid for checking ranges; used for low-tier ENVs and Score Bases</td></tr>
+            <tr><td>Ground</td><td>Grids</td><td>Shows/hides the four-biome ground (and base borders/ranges)</td></tr>
+            <tr><td>7x7 Grid</td><td>Grids</td><td>Where harvesters can be placed — can't place near enemy bases; used for Pressure-Bug raiding</td></tr>
+            <tr><td>Stash Placement</td><td>Grids</td><td>53-tile minimum square between two gold stashes (on by default)</td></tr>
+            <tr><td>Stash Range</td><td>Grids</td><td>18-tile build radius around the stash (on by default)</td></tr>
+            <tr><td>Spawn Circle</td><td>Grids</td><td>Zombie-spawn ring (18·√2 tiles); also toggles tower/heal range indicators (on by default)</td></tr>
+            <tr><td>Blocked Areas</td><td>Grids</td><td>Zombie-pathing block zones, offset one 48px grid to the bottom-right</td></tr>
+            <tr><td>Purple/Blue T6 Textures</td><td>Textures</td><td>Switch Tier-6 between Amethyst and Diamond skins</td></tr>
+            <tr><td>Default/Themed Zombies</td><td>Textures</td><td>Switch zombies between default and biome-themed textures</td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="localhost">Localhost tab — your player &amp; Sockets</h2>
+        <p>
+          Every Localhost item is a plain <code>this.scripts[key]</code> flag (with mutual-exclusion enforced for the
+          wall/harvester families). The full schema, straight from <code>createScriptMenu</code>:
+        </p>
+        <span class="code-label">script.js — the Localhost tab schema</span>
+        <pre><code class="language-javascript">{ title: "Defense",   items: [["autoheal","Auto Heal"],["autobow","Auto Bow"],["autospear","Auto Spear"],["autoshield","Auto Shield"],["autoaim","Auto Aim"],["autotimeout","Auto Timeout"]] },
+{ title: "Pets",      items: [["autopetpotion","Buy Pet Potion"],["autopetheal","Pet Heal"],["autorevivepets","Revive Pet"],["autoevolvepets","Evolve Pet"]] },
+{ title: "Base",      items: [["autobuild","Auto Build"],["autoupgrade","Auto Upgrade"],["upgradeall","Upgrade All"],["sellall","Sell All"],["uth","UTH"],["towerheal","Tower Heal"],["autorefiller","Auto Refiller"]] },
+{ title: "Placement", items: [["walls3x3","Walls 3x3"],["walls5x5","Walls 5x5"],["walls7x7","Walls 7x7"],["walls9x9","Walls 9x9"],["harvs4x4","Harvs 4x4"],["harvs8x8","Harvs 8x8"]] },
+{ title: "Multibox",  items: [["mousemove","Mouse Move"],["positionlock","Position Lock"],["wasd","WASD"],["autofollow","Auto Follow"]] },
+{ title: "Tools",     items: [["showrss","Player Info"],["clearchat","Clear Chat"],["chatspam","Chat Spam"],["xkey","X Key"],["scorelogger","Score Logger"],["autorespawn","Auto Respawn"],["autoaltjoin","Auto Alt Join"],["joindelay","Join Delay"],["sesswitcher","Ses Switcher"],["singlescorelogger","1P Score Logger"]] }</code></pre>
+        <table>
+          <thead><tr><th>Section</th><th>Toggles &amp; what each does</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Defense</strong></td><td><strong>Auto Heal</strong> (potion below low HP) · <strong>Auto Bow</strong> (auto-attack) · <strong>Auto Spear</strong> (buy Spear on Sockets to raid) · <strong>Auto Shield</strong> (T1 ZombieShield) · <strong>Auto Aim</strong> (player+Socket aimbot) · <strong>Auto Timeout</strong> (buy Pause → AITO). Code on <a href="userscript.html#defense">Defense automations</a>.</td></tr>
+            <tr><td><strong>Pets</strong></td><td><strong>Buy Pet Potion</strong> · <strong>Pet Heal</strong> (below low HP) · <strong>Revive Pet</strong> (when dead) · <strong>Evolve Pet</strong> (token-gated ladder — see <a href="userscript.html#pets">Pets</a>)</td></tr>
+            <tr><td><strong>Base</strong></td><td><strong>Auto Build</strong>/<strong>Auto Upgrade</strong> (replay a recorded base — needs <code>!record</code>+<code>!arb</code>/<code>!aru</code>) · <strong>Upgrade All</strong> · <strong>Sell All</strong> · <strong>UTH</strong> (upgrade low-HP towers to tank) · <strong>Tower Heal</strong> (heal-spell low-HP towers) · <strong>Auto Refiller</strong> (spawn Alts to 40 players — see <a href="userscript.html#base">Base automations</a>)</td></tr>
+            <tr><td><strong>Placement</strong></td><td><strong>Walls 3x3 → 9x9</strong> &amp; <strong>Harvs 4x4 / 8x8</strong> — mutually-exclusive placement-spam interceptors that trap players; full code on <a href="commands.html#placement-spam">Chat Commands</a></td></tr>
+            <tr><td><strong>Multibox</strong></td><td><strong>Mouse Move</strong> · <strong>Position Lock</strong> · <strong>WASD</strong> · <strong>Auto Follow</strong> — drive how Sockets move; see <a href="multibox.html#multibox-tab">the Multibox tab</a></td></tr>
+            <tr><td><strong>Tools</strong></td><td><strong>Player Info</strong> · <strong>Clear Chat</strong> · <strong>Chat Spam</strong> · <strong>X Key</strong> · <strong>Score Logger</strong> · <strong>Auto Respawn</strong> · <strong>Auto Alt Join</strong> · <strong>Join Delay</strong> (stage Sockets — see <a href="keybinds.html#join-delay">Join Delay</a>) · <strong>Ses Switcher</strong> · <strong>1P Score Logger</strong></td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="sessions-tab">Sessions tab — control the headless Bot</h2>
+        <p>
+          The Sessions tab is marked <code>session: true</code>, so every item carries its <code>e…</code>/<code>d…</code>
+          relay codes inline in the schema — clicking a button sends the exact same message as the matching chat
+          command. This is the menu face of the <a href="reference-commands.html#session">Session command relay</a>:
+        </p>
+        <span class="code-label">script.js — Sessions tab schema (codes shipped inline with each item)</span>
+        <pre><code class="language-javascript">{ title: "Defense", items: [
+    ["sessionAutobow","Auto Bow","eatb","datb"], ["sessionAutoaim","Auto Aim","eaa","daa"],
+    ["sessionAimZombies","Aim Zombies","eaaz","daaz"], ["sessionAimDemons","Aim Demons","eaad","daad"],
+    ["sessionTimeout","Auto Timeout","eat","dat"], ["sessionAutoWeapon","Weapon Switch","eaws","daws"],
+    ["sessionClearZombies","Clear Zombies","eacz","dacz"], ["sessionChatSpam","Chat Spam","esp","dsp"] ] },
+{ title: "Base", items: [
+    ["sessionAutobuild","Auto Build","eab","dab"], ["sessionAutoupgrade","Auto Upgrade","eau","dau"],
+    ["sessionUpgradeAll","Upgrade All","eua","dua"], ["sessionSellAll","Sell All","esa","dsa"],
+    ["sessionUpgradeHealth","UTH","euth","duth"], ["sessionTowerHeal","Tower Heal","eth","dth"],
+    ["sessionAhrc","AHRC","eahrc","dahrc"], ["sessionAntiArrow","Anti Arrow","eaar","daar"],
+    ["sessionRevert","Revert Towers","erev","drev"], ["sessionReturnItems","Return Items","erit","drit"] ] },
+{ title: "Misc", items: [
+    ["sessionPositionLock","Position Lock","epl","dpl"], ["sessionFollow","Auto Follow","epf","dpf"],
+    ["sessionAutoMove","Auto Move","eatm","datm"], ["sessionAimLock","Aim Lock","eal","dal"],
+    ["sessionWallBounce","Wall Bounce","ewb","dwb"], ["sessionPlayerTrick","Player Trick","ept","dpt"],
+    ["sessionReverseTrick","Reverse Trick","erpt","drpt"], ["sessionBossReverse","Boss Reverse","ebrpt","dbrpt"],
+    ["sessionTokenReverse","Token Reverse","etrpt","dtrpt"], ["sessionAutoSell","Auto Sell","easl","dasl"] ] },
+{ title: "Actions", actions: [
+    ["Lock Position","lock"], ["Second Lock","2lock"], ["Aim Lock Pos","alock"],
+    ["Horizontal WB","hor"], ["Vertical WB","ver"], ["Wall Lock 1","wlock1"],
+    ["Wall Lock 2","wlock2"], ["Ping","ping"], ["Uptime","uptime"] ] }</code></pre>
+        <p>
+          Because the toggle codes are identical to the chat-command relay codes, the per-item behavior is exactly the
+          one documented in the <a href="reference-commands.html#session">Command Reference table</a> — Defense, Pets,
+          Base, and Misc are all enable/disable pairs that flip a <code>bot.scripts.*</code> flag, while the
+          <strong>Actions</strong> group (Lock Position, the two Wall Locks, Aim Lock Pos, Horizontal/Vertical WB, Ping,
+          Uptime) fire the bare one-shot verbs. The handful of Sessions features the manual lists that have no
+          chat-command twin — <strong>Clear Zombies</strong>, <strong>Weapon Switch</strong>, <strong>Anti Arrow</strong>,
+          <strong>Revert Towers</strong>, <strong>Return Items</strong>, and the trick variants — are reachable both
+          ways (e.g. <code>!acz</code>, <code>!aws</code>, <code>!aar</code>, <code>!rev</code>, <code>!rit</code>) since
+          they share the same codes.
+        </p>
+        <div class="note">
+          <p>
+            <strong>Why the duplication is intentional:</strong> a Session is headless, so there's no in-game menu
+            running inside it. The menu you see is in <em>your</em> browser, attached to the Session — so a "menu
+            toggle" and a "chat command" are just two front-ends emitting the same <code>e…</code>/<code>d…</code>
+            message to the same Bot. That's the whole reason the schema stores the relay codes as data rather than
+            hard-coding handlers.
+          </p>
+        </div>
+
+        <h2 id="stats">Statistics tab</h2>
+        <p>
+          The Statistics tab (<code>statistics: true</code>) is a read-out panel, not a set of toggles. Its markup is
+          a grid of <code>data-stat</code> cells that an auto-updater fills every 0.5s — CPU%, memory, heap, ZOMBS
+          ping, server id, session count, and uptimes — plus a manual <strong>Refresh Stats</strong> button:
+        </p>
+        <span class="code-label">script.js — the Statistics panel markup</span>
+        <pre><code class="language-javascript">&lt;div class="hud-statistic"&gt;&lt;span&gt;Process CPU&lt;/span&gt;&lt;strong data-stat="cpuPercent"&gt;--&lt;/strong&gt;&lt;small&gt;%&lt;/small&gt;&lt;/div&gt;
+&lt;div class="hud-statistic"&gt;&lt;span&gt;ZOMBS Ping&lt;/span&gt;&lt;strong data-stat="zombsPingMs"&gt;--&lt;/strong&gt;&lt;small&gt;ms&lt;/small&gt;&lt;/div&gt;
+&lt;div class="hud-statistic"&gt;&lt;span&gt;Sessions&lt;/span&gt;&lt;strong data-stat="sessionsCount"&gt;--&lt;/strong&gt;&lt;small&gt;active&lt;/small&gt;&lt;/div&gt;
+&lt;div class="hud-statistic"&gt;&lt;span&gt;Session Uptime&lt;/span&gt;&lt;strong data-stat="sessionUptime"&gt;--&lt;/strong&gt;&lt;/div&gt;
+&lt;a class="btn hud-statistics-refresh"&gt;Refresh Stats&lt;/a&gt;</code></pre>
+        <p>
+          Per the manual, <strong>Refresh Stats</strong> <em>"manually updates the Statistics that are auto updated
+          every 0.5 seconds. This also updates your Ping, which isn't auto measured"</em> — the stats stream comes from
+          the Session Saver (<code>sendSessionStats</code>), while ping is the one value the client must actively probe.
+          The Sessions-tab <strong>Ping</strong> and <strong>Uptime</strong> actions feed into the same panel.
+        </p>
+
+        <footer class="page-footer">
+          See also: <a href="userscript.html">The In-Game Script</a> for the deep-dives on how the Localhost toggles
+          actually run each tick, <a href="reference-commands.html">Command Reference</a> for the chat-command twins of
+          every toggle here, and <a href="sessions.html#control-panel">Session Saver</a> for the server side of the
+          homepage menu.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>

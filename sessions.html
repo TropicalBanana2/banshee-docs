@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — Session Saver</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="sessions">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>Session Saver</h1>
+        <span class="subtitle"><code>zombsSessions.js</code> — a ~2,500-line WebSocket server that runs fully headless, persistent bots which keep a base alive whether or not anyone's browser is open.</span>
+
+        <p>
+          A <strong>Session</strong> is a <code>Bot</code> instance hosted entirely inside <code>zombsSessions.js</code>
+          — its own <code>WebSocket</code> straight to a zombs.io server, its own binary codec, its own automation
+          flags, its own AHRC schedule. It runs on a remote machine (a "VPS" in the manual's words) and keeps farming,
+          building, and defending around the clock. The browser doesn't drive it; the browser <em>attaches</em> to it —
+          authenticates, pulls a full state snapshot, and from then on relays chat-prefixed commands to it and renders
+          whatever it reports back. That attach flow (salt → verify → <code>getSyncNeeds</code> → <code>applyVerifyData</code>)
+          is documented in full on the <a href="architecture.html#session-attach">architecture page</a>; this page is
+          about what's actually running on the other end of that connection.
+        </p>
+
+        <span class="pill accent">class Bot — zombsSessions.js:734</span>
+        <span class="pill">WebSocket server · port 8090</span>
+        <span class="pill">~2,500 lines</span>
+
+        <h2 id="auth">Gatekeeping the control channel</h2>
+        <p>
+          Every inbound WebSocket connection starts unauthenticated (<code>hasAccess = false</code>). The very first
+          message must be a <code>salt,&nbsp;&nbsp;;&lt;password&gt;</code> handshake matching the server's in-memory
+          <code>salt</code> string — anything else, and the socket is closed immediately. Once authenticated, the same
+          connection becomes the channel for <em>everything</em>: spawning bots, attaching to them, and forwarding
+          their packets:
+        </p>
+        <span class="code-label">zombsSessions.js — connection gate</span>
+        <pre><code class="language-javascript">wss.on("connection", (ws) => {
+    let hasAccess = false;
+    ws.on("message", (m) => {
+        let x = new Uint8Array(m);
+        if (!hasAccess &amp;&amp; x.length &gt; 0) {
+            const msg = decode(m);
+            const args = msg.split(",  ;");
+            if (args[0] === "salt" &amp;&amp; args[1] === salt) {
+                hasAccess = true;
+                ws.id = ++connectionCounts;
+                connections.set(ws.id, ws);
+                ws.sendMessage("accesssuccess");
+                ws.sendMessage(`prfpsks,  ;${Object.keys(keys)}`);
+                return;
+            }
+            ws.close();
+            return;
+        }
+        if (!hasAccess) return;
+        // … relay/command handling continues below
+    });
+});</code></pre>
+        <p>
+          Notice the password isn't fixed at startup — <code>changehasaccess</code> lets an already-authenticated
+          client rotate <code>salt</code> on the fly (capped at 50 characters), and the server logs the new value to
+          its own console. That's the same <code>salt</code> the homepage's <code>changePassword()</code> handler
+          writes to when you update a session's password from the browser.
+        </p>
+
+        <h2 id="relay-prefixes">The packet relay — prefix bytes 1 and 2</h2>
+        <p>
+          Once a connection is <code>verified</code> against a specific session, two binary prefixes turn it into a
+          full-duplex pass-through to that <code>Bot</code>'s live game socket — exactly the mechanism
+          <code>User.applyVerifyData</code> wires up client-side (see the architecture page for that half):
+        </p>
+        <span class="code-label">zombsSessions.js — relay dispatch by prefix byte</span>
+        <pre><code class="language-javascript">if (x[0] === 1 &amp;&amp; ws.isVerified &amp;&amp; session) {
+    x = x.slice(1);
+    const opcode = x[0];
+    if (opcode === 9) {
+        const data = session.codec.decode(x);
+        if (data.name === "BuyItem" &amp;&amp; data.response.tier === 1) {
+            if (data.response.itemName === "PetCARL" || data.response.itemName === "PetMiner") return;
+            if (data.response.itemName === "Pickaxe" &amp;&amp; session.inventory.Pickaxe) return;
+            // … same one-per-slot guards for Spear/Bow/Bomb
+        }
+        if (data.name === "SetPartyName" &amp;&amp; !(encode(data.response.partyName).length &lt;= 49)) return;
+        if (data.name === "SendChatMessage" &amp;&amp; !(encode(data.response.message).length &lt;= 249)) return;
+    }
+    session.ws.send(x);
+    return;
+}
+if (x[0] === 2 &amp;&amp; ws.isVerified) {
+    if (!session) return;
+    if (session.ws.readyState === 1) {
+        session.ws.send(x.slice(1));
+    }
+    return;
+}</code></pre>
+        <p>
+          Prefix <code>1</code> is a <em>decoded</em> RPC/Input forward — and notably, the server doesn't just blindly
+          relay it. It decodes opcode-9 (<code>RPC</code>) packets and applies the exact same sanity checks zombs.io
+          itself would reject on length or duplicate-purchase grounds (one starter weapon per slot, party names ≤49
+          bytes, chat messages ≤249 bytes) <em>before</em> spending the bandwidth to forward them — guarding the
+          headless bot from a malformed or malicious browser-side payload corrupting its state. Prefix <code>2</code>
+          is a raw buffer pass-through with no inspection at all, used for the lower-level binary frames the
+          <code>User</code> class forwards directly. The same two checks are duplicated in the <code>"packet"</code>
+          JSON-command path a few lines down, for browsers that build RPCs from JS objects instead of raw bytes.
+        </p>
+
+        <h2 id="constructor">The <code>Bot</code> constructor</h2>
+        <p>
+          Spinning up a Session means opening a second WebSocket — this time from the <em>server</em> straight to
+          zombs.io — and initializing what amounts to an entire parallel game client: its own binary codec
+          (<code>new BinCodec()</code>), its own <code>Scripts</code> flag bag, its own building/entity/harvester maps,
+          and the exact same 8-tier AHRC schedule used by the player and every <a href="multibox.html">Alt</a>:
+        </p>
+        <span class="code-label">zombsSessions.js — Bot constructor (admission control &amp; state init)</span>
+        <pre><code class="language-javascript">class Bot {
+    constructor(sessionName = null, name = "", sid = "", psk = "", pt = false) {
+        if (!sid || !serverMap.get(sid)) return;
+        if ((serversSessions[sid]?.size ?? 0) &gt;= RECONNECT_MAX_WS) return;
+        if (serversSessions[sid]) {
+            serversSessions[sid].forEach((ws) =&gt; {
+                if (ws.readyState === 2 || ws.readyState === 3) {
+                    ws.close();
+                    serversSessions[sid].delete(ws);
+                }
+            });
+        }
+        this.ws = new WebSocket(`wss://${serverMap.get(sid).host}`, { headers: { "Origin": "", "User-Agent": "" } });
+        this.ws.binaryType = "arraybuffer";
+        this.ws.onclose = () =&gt; {
+            // … unregisters from serversSessions/sessions, frees the WASM Module,
+            //     and — if this Bot was attached and the server's autoReconnect is on — enqueueReconnect(this)
+        }
+        this.serverId = sid;
+        this.psk = psk;
+        this.playerTrickPsk = pt ? psk : null;
+        this.codec = new BinCodec();
+        this.scripts = new Scripts();
+        this.scripts.playertrick = pt;
+        this.harvesterTicks = [
+            { tick: 0, resetTick: 31, deposit: 0.4, tier: 1 },
+            { tick: 0, resetTick: 29, deposit: 0.6, tier: 2 },
+            // … tiers 3-8, byte-identical to the in-browser AHRC schedule
+        ]
+    }
+}</code></pre>
+        <p>
+          Two admission checks run before anything else: a hard cap of <code>RECONNECT_MAX_WS</code> (9) concurrent
+          sockets per server id, and a sweep that force-closes any half-dead sockets
+          (<code>readyState</code> 2/3 — closing/closed) still lingering in <code>serversSessions[sid]</code>. Both
+          exist for the same reason — <code>new Bot(...)</code> gets called constantly (manual spawns, the reconnect
+          queue, the refiller, auto break-in), and without these guards a bad server connection could spiral into
+          dozens of zombie sockets piling up against the same zombs.io server.
+        </p>
+
+        <h2 id="tick-loop">The tick loop — <code>onEntitiesUpdateHandler</code></h2>
+        <p>
+          This is the headless mirror of <a href="multibox.html#tick-loop"><code>Alt.onEntityUpdate</code></a> and the
+          main script's bot loop — the same shape, the same toggle-driven structure, scaled up with PvP-aware
+          targeting logic that doesn't make sense for a follower alt. A representative slice — auto weapon-switching
+          by distance to the nearest enemy:
+        </p>
+        <span class="code-label">zombsSessions.js — distance-based weapon switching (autoweaponswitch)</span>
+        <pre><code class="language-javascript">if (this.scripts.autoweaponswitch &amp;&amp; this.nearestPlayer) {
+    const dist = Math.hypot(this.nearestPlayer.x - this.myPlayer.position.x, this.nearestPlayer.y - this.myPlayer.position.y);
+    if (dist &gt; 300 &amp;&amp; this.myPlayer.weaponName !== "Bow" &amp;&amp; this.inventory.Bow) {
+        // … equip Bow, debounced via this.bowTicks (10-tick cooldown before re-checking)
+    }
+    if (dist &gt; 100 &amp;&amp; dist &lt;= 300 &amp;&amp; this.myPlayer.weaponName !== "Bomb" &amp;&amp; this.inventory.Bomb) {
+        // … equip Bomb, debounced via this.bombTicks
+    }
+    if (dist &lt;= 100 &amp;&amp; this.myPlayer.weaponName !== "Spear" &amp;&amp; this.inventory.Spear) {
+        // … equip Spear, debounced via this.spearTicks
+    }
+}</code></pre>
+        <p>
+          That's a three-tier engagement range baked directly into the bot: snipe with the Bow past 300 units, switch
+          to Bombs in the 100–300 range, and close to melee Spear range under 100 — each transition gated by its own
+          10-tick counter so the bot doesn't flicker between weapons as a target weaves in and out of a boundary
+          distance. The same tick also drives <a href="userscript.html#ahrc">AHRC</a> via byte-identical
+          <code>depositAhrc</code>/<code>collectAhrc</code> methods, chat-spam, aim-lock, and a small
+          <code>buildingUids_1</code> garbage-collector that expires stale building references after 10 ticks.
+        </p>
+
+        <h2 id="enterworld">Entering the world — and faking a real client</h2>
+        <p>
+          <code>onEnterWorldHandler</code> runs the same starter-kit bring-up as
+          <a href="multibox.html#enterworld"><code>Alt.onEnterWorld</code></a> (HatHorns, PetCARL, PetMiner, join by
+          share key), but headless bots have one problem an in-browser alt doesn't: there's no real renderer to report
+          believable performance metrics to the server. So the Session fabricates one — a hand-written
+          <code>Metrics</code> RPC with plausible-looking FPS, ping, and frame-interpolation numbers baked in as
+          constants:
+        </p>
+        <span class="code-label">zombsSessions.js — onEnterWorldHandler (anti-detection: a fake client Metrics report)</span>
+        <pre><code class="language-javascript">for (let i = 0; i &lt; 26; i++) {
+    this.sendPacket(3, { up: 1 });
+}
+this.sendPacket(7, {});
+this.sendPacket(9, {
+    name: "Metrics",
+    minFps: 21.74, maxFps: 70.2, currentFps: 60.34, averageFps: 59.7,
+    framesRendered: 7442, framesInterpolated: 7442, framesExtrapolated: 0,
+    allocatedNetworkEntities: 200,
+    currentClientLag: 203, minClientLag: 99, maxClientLag: 398,
+    currentPing: 101.5, minPing: 91, maxPing: 113, averagePing: 96.85,
+    longFrames: 1, stutters: 142, group: 0, isMobile: 0,
+    timeResets: 1, maxExtrapolationTime: 0, extrapolationIncidents: 0,
+    totalExtrapolationTime: 0, differenceInClientTime: 16.7
+});</code></pre>
+        <p>
+          The 26 repeated <code>{ up: 1 }</code> input packets right before it are the bot physically walking forward
+          off the spawn point — almost certainly to clear the protective spawn area before the server starts expecting
+          normal play patterns. Between the canned <code>Metrics</code> report and the same
+          <code>wasmmodule()</code>/<code>onDecodeOpcode5</code> anti-bot solver documented on the
+          <a href="architecture.html#anti-bot">architecture page</a>, a Session is built to look — at the protocol
+          level — indistinguishable from a real, if laggy, browser tab.
+        </p>
+
+        <h2 id="control-panel">The control panel — break-in, refill, reconnect, farm</h2>
+        <p>
+          Each entry in <code>serverMap</code> (one per configured zombs.io server) carries its own independent set of
+          automation flags, toggled from the homepage's Session Saver control panel via short text commands over the
+          same authenticated WebSocket. The panel's button handlers in <code>client.html</code> map directly onto the
+          server-side switch:
+        </p>
+        <table>
+          <thead><tr><th>Panel button</th><th>Wire command</th><th>Server-side effect</th></tr></thead>
+          <tbody>
+            <tr><td>Enable/Disable Auto Break In</td><td><code>eabi,&nbsp;&nbsp;;&lt;sid&gt;,&nbsp;&nbsp;;&lt;sessionName&gt;,&nbsp;&nbsp;;&lt;name&gt;,&nbsp;&nbsp;;&lt;psk&gt;</code> / <code>dabi</code></td><td>Sets <code>server.autoBreakIn</code> + stashes the session name/display name/party share key the spawned bot should use</td></tr>
+            <tr><td>Enable/Disable Auto Refiller</td><td><code>esrf,&nbsp;&nbsp;;&lt;sid&gt;</code> / <code>dsrf</code></td><td>Sets <code>server.filler</code> — keeps spawning fresh, party-less bots whenever the server isn't full</td></tr>
+            <tr><td>Enable/Disable Reconnecting</td><td><code>earc,&nbsp;&nbsp;;&lt;sid&gt;</code> / <code>darc</code></td><td>Sets <code>server.autoReconnect</code>; disabling also calls <code>clearReconnectState(sid)</code>, wiping any queued reconnects for that server</td></tr>
+            <tr><td>Enable/Disable Auto Farm</td><td><code>eafr,&nbsp;&nbsp;;&lt;sid&gt;</code> / <code>dafr</code></td><td>Sets <code>server.autoFarm</code> — gates whether <code>this.hasFarmed</code> gets set immediately on world-entry or only after a real farming pass</td></tr>
+            <tr><td>Enable/Disable Party Refiller</td><td><code>eafp,&nbsp;&nbsp;;&lt;sid&gt;</code> / <code>dafp</code></td><td>Sets <code>server.partyFiller</code> — refill bots auto-join a configured party once it's missing members</td></tr>
+            <tr><td>Add/Delete Party Refiller Key</td><td><code>addafpsk,&nbsp;&nbsp;;&lt;psk&gt;,&nbsp;&nbsp;;&lt;sid&gt;</code> / <code>removeafpsk</code></td><td>Registers a party share key (validated to exactly 20 chars) into <code>server.keys</code> and the global <code>keys</code> table broadcast to clients as <code>prfpsks</code></td></tr>
+          </tbody>
+        </table>
+
+        <p>
+          <strong>Auto Break-In</strong> is driven from a simple 15-second sweep over every server entry — if the flag
+          is set, it just keeps spawning a fresh bot with the stashed credentials until one successfully gets inside
+          (at which point <code>onEnterWorldHandler</code> flips <code>autoBreakIn</code> back off for that server):
+        </p>
+        <span class="code-label">zombsSessions.js — Auto Break-In sweep</span>
+        <pre><code class="language-javascript">setInterval(() => {
+    serverMap.forEach((e) => {
+        if (e.autoBreakIn) {
+            new Bot(e.abiSessionName, e.abiName, e.id, e.abiPsk, false);
+        }
+    });
+}, 15000);</code></pre>
+
+        <p>
+          <strong>Auto Refiller</strong> (<code>filler</code>) and <strong>Party Filler</strong>
+          (<code>partyFiller</code>) both run from inside an existing bot's own tick loop — each live Session checks
+          its server's flags and, if conditions are right, either spawns a brand-new helper bot or joins a configured
+          party itself:
+        </p>
+        <span class="code-label">zombsSessions.js — refiller &amp; party-filler checks (inside the tick loop)</span>
+        <pre><code class="language-javascript">const server = serverMap.get(this.serverId);
+if (server.filler &amp;&amp; this.tick &gt; server.tick &amp;&amp; this.players !== 40) {
+    server.tick = this.tick + 300;
+    new Bot(this.sessionName, this.name, this.serverId, "", false);
+}
+if (server.partyFiller &amp;&amp; !this.scripts.playertrick &amp;&amp; !this.scripts.reverseplayertrick
+    &amp;&amp; !this.scripts.bossreverseplayertrick &amp;&amp; !this.scripts.tokenreverseplayertrick &amp;&amp; !this.gs) {
+    if (!Object.keys(server.keys).length) return;
+    if (!Object.keys(server.keys).includes(this.psk)) {
+        this.sendPacket(9, {
+            name: "JoinPartyByShareKey",
+            partyShareKey: Object.keys(server.keys)[Math.floor(Math.random() * Object.keys(server.keys).length)]
+        });
+    }
+}</code></pre>
+        <p>
+          The refiller throttles itself with <code>server.tick</code> — every spawn pushes the next allowed spawn 300
+          ticks (about 15 seconds at the game's 20-tick rate) into the future, and it only fires while the server is
+          under its 40-player cap; the manual's <code>!af</code> entry describes the same day/night-aware behavior for
+          the in-browser equivalent ("Filling during Night will only work at 35+ players… a maximum of 5 Sockets can be
+          sent at a time"). Party Filler picks a <em>random</em> key from whichever ones have been registered for that
+          server — spreading helper bots across multiple configured parties rather than funneling everyone into one.
+        </p>
+
+        <h2 id="reconnect">Auto-reconnect — a rate-limited queue, not a retry loop</h2>
+        <p>
+          When <code>autoReconnect</code> is on and a verified bot's socket drops, it doesn't just retry immediately —
+          it gets pushed onto a per-server queue with deduplication and burst limiting, drained by a single shared
+          interval:
+        </p>
+        <span class="code-label">zombsSessions.js — reconnect constants &amp; the draining interval</span>
+        <pre><code class="language-javascript">const RECONNECT_TICK_MS = 5000;
+const RECONNECT_BURST_MS = 7000;
+const RECONNECT_BURST_MAX = 5;
+const RECONNECT_MAX_WS = 9;
+
+setInterval(() =&gt; {
+    const t = performance.now();
+    for (const sid of [...reconnectQ.keys()]) {
+        const q = reconnectQ.get(sid);
+        if (!serverMap.get(sid)?.autoReconnect || !q?.length) continue;
+        let b = reconnectBurst.get(sid);
+        if (!b) reconnectBurst.set(sid, b = { n: 0, t0: t });
+        if (t - b.t0 &gt;= RECONNECT_BURST_MS) b.n = 0, b.t0 = t;
+        if (b.n &gt;= RECONNECT_BURST_MAX || (serversSessions[sid]?.size ?? 0) &gt;= RECONNECT_MAX_WS) continue;
+        const item = q.shift();
+        // … spawns new Bot(...) with the queued credentials, re-queues on failure,
+        //     advances the burst counter on success
+    }
+}, RECONNECT_TICK_MS);</code></pre>
+        <p>
+          Reading the constants together: checks run every 5 seconds, but each server can only actually spawn up to 5
+          reconnects within any rolling 7-second burst window, and never more than 9 total live sockets. The
+          deduplication key (<code>enqueueReconnect</code>'s <code>${sessionName}\0${name}\0${empty}\0${psk}</code>
+          composite) stops the same logical bot from being queued twice if it drops again before its first reconnect
+          lands — and the drain loop re-queues an item at the front (<code>q.unshift</code>) if the spawn didn't
+          actually increase the live socket count, so a server that's currently rejecting connections doesn't silently
+          eat queue entries.
+        </p>
+
+        <h2 id="commands">Server-side command relay</h2>
+        <p>
+          This is the other half of the <code>e</code>/<code>d</code>-prefixed relay documented on the
+          <a href="commands.html#relay">chat commands page</a>: the browser sends a short code like
+          <code>"eaa"</code> over <code>user.sendMessage</code>, and this switch turns it into a flag flip on the
+          attached <code>Bot</code>'s own <code>scripts</code> object — the headless equivalent of the player toggling
+          <a href="userscript.html#toggles"><code>ban.scripts</code></a>:
+        </p>
+        <span class="code-label">zombsSessions.js — command relay (autobuild shown in full; the rest follow the same enable/disable shape)</span>
+        <pre><code class="language-javascript">case "eab":
+    if (!session || !session.gs) return;
+    session.scripts.autobuild = true;
+    session.inactiveRebuilder.forEach((e, t) =&gt; session.inactiveRebuilder.delete(t));
+    session.rebuilder.forEach((e, t) =&gt; session.rebuilder.delete(t));
+    for (const b of session.buildings.values()) {
+        session.rebuilder.set(
+            (b.x - session.gs.x) / 24 + (b.y - session.gs.y) / 24 * 1000,
+            [(b.x - session.gs.x) / 24, (b.y - session.gs.y) / 24, b.type,
+             (session.entities.get(b.uid) ? session.entities.get(b.uid).targetTick.yaw : 0)]
+        );
+    }
+    break;
+case "dab":
+    if (!session) return;
+    session.scripts.autobuild = false;
+    session.inactiveRebuilder.forEach((e, t) =&gt; session.inactiveRebuilder.delete(t));
+    session.rebuilder.forEach((e, t) =&gt; session.rebuilder.delete(t));
+    break;
+case "eaa": session.scripts.autoaim = true; break;
+case "daa": session.scripts.autoaim = false; break;
+case "eapr": session.scripts.autopetrevive = true; break;
+case "eape": session.scripts.autopetevolve = true; break;
+case "eaph": session.scripts.autopetheal = true; break;
+case "eaaz": session.scripts.autoaimzombies = true; break;
+case "eaad": session.scripts.autoaimdemons = true; break;
+case "ept":
+    session.scripts.playertrick = true;
+    session.playerTrickPsk = session.psk;
+    break;</code></pre>
+        <p>
+          <code>eab</code>/<code>dab</code> are the meatiest pair because enabling auto-build has to actually
+          <em>compute</em> something — it walks every building the Session currently owns, converts each into the same
+          gold-stash-relative grid coordinates used by <code>!record</code>/<code>!arb</code> on the
+          <a href="commands.html#record">chat commands page</a>, and seeds a fresh <code>rebuilder</code> map from
+          scratch. Most of the rest are one-line flag flips — but they all share the
+          <code>if (!session) return;</code> guard, since these commands only make sense once a browser is actually
+          <code>verified</code> against a live session.
+        </p>
+
+        <h2 id="sync">The sync snapshot — <code>getSyncNeeds</code></h2>
+        <p>
+          The piece that makes "attaching" to an already-running Session feel seamless rather than like joining mid-game:
+          a single method that packages the bot's <em>entire</em> live state — starting tick, party info, day/night
+          cycle, leaderboard, every known building and entity, full inventory, chat backlog, and even the codec's
+          internal entity-tracking tables — into one JSON blob the browser can replay through
+          <a href="architecture.html#session-attach"><code>applyVerifyData</code></a> as if it had been there from the
+          start:
+        </p>
+        <span class="code-label">zombsSessions.js — getSyncNeeds (abridged)</span>
+        <pre><code class="language-javascript">getSyncNeeds() {
+    const syncNeeds = [];
+    syncNeeds.push({ allowed: 1, uid: this.uid, startingTick: this.tick, tickRate: 20, players: 1, maxPlayers: 40, … opcode: 4 });
+    syncNeeds.push({ name: "PartyInfo", response: this.partyInfo, opcode: 9 });
+    syncNeeds.push({ name: "PartyShareKey", response: { partyShareKey: this.psk }, opcode: 9 });
+    syncNeeds.push({ name: "DayCycle", response: this.dayCycle, opcode: 9 });
+    syncNeeds.push({ name: "Leaderboard", response: this.leaderboard, opcode: 9 });
+    syncNeeds.push({ name: "SetPartyList", response: Object.values(this.parties), opcode: 9 });
+    // … collects this.buildings, this.entities (as [uid, targetTick] pairs), and the codec's
+    //     sortedUidsByType / removedEntitiesObj / absentEntitiesFlags / updatedEntityFlags tables
+    return {
+        tick: this.tick, entities, opcode: 0, syncNeeds, localBuildings,
+        inventory: this.inventory, messages: this.messages, serverId: this.serverId,
+        petActivated: !!this.petActivated, isPaused: this.myPlayer ? this.myPlayer.isPaused : 0,
+        sortedUidsByType, removedEntitiesObj: this.codec.removedEntitiesObj,
+        absentEntitiesFlags: …, updatedEntityFlags: …
+    };
+}</code></pre>
+        <p>
+          That last group — the codec's internal flag/index tables — is the detail that makes this more than a simple
+          "send the current world state" dump: it's reconstructing the <em>exact decoder state</em> the live connection
+          is in, byte-tracking-table and all, so that the very next entity-update packet the browser receives from the
+          relay decodes correctly against a codec that's been "warmed up" to match. Get this wrong and the binary
+          protocol's incremental entity diffs — which assume a continuous decode history — would desync instantly.
+        </p>
+
+        <footer class="page-footer">
+          See also: <a href="architecture.html#session-attach">Architecture — the session-attach flow</a> for the
+          browser side of this handshake, <a href="commands.html#relay">Chat Commands — the Session relay</a> for the
+          full <code>e</code>/<code>d</code> command table, and <a href="multibox.html">Multibox (Sockets / Alts)</a>
+          for the in-browser sibling this headless bot mirrors.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>

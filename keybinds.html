@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — Keybinds &amp; Toggles</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="keybinds">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>Keybinds &amp; Toggles</h1>
+        <span class="subtitle"><code>onKeyDown</code> / <code>onKeyUp</code> / <code>onMouseDown</code> / <code>onMouseUp</code> — 28 fixed key binds that drive socket control, building actions, and one-press toggles, all gated behind a single guard clause.</span>
+
+        <p>
+          Banshee's manual is upfront about one thing: <em>"Keybinds are fixed and cannot be changed. These may vary
+          depending on your Keyboard Layout"</em> — which is why the switch below is keyed on
+          <code>e.code</code> (the physical key position, e.g. <code>BracketLeft</code>) rather than <code>e.key</code>
+          (the character it produces). On a US QWERTY layout <code>BracketLeft</code> is <kbd>[</kbd>; on the AZERTY
+          layout the manual was written for, the same physical key produces <kbd>è</kbd> — hence the manual lists keys
+          like <kbd>è</kbd>, <kbd>ò</kbd>, <kbd>à</kbd>, and <kbd>ù</kbd> for what this page calls
+          <code>BracketLeft</code>, <code>Slash</code>, <code>Quote</code>, and <code>Backslash</code>.
+        </p>
+
+        <h2 id="guard">The shared guard clause</h2>
+        <p>
+          Every key handler opens with the same two checks: bail on key-repeat or when you're not actually in the
+          world, and skip entirely while focus is inside a text input — so typing in chat or a settings field never
+          accidentally fires a bot toggle:
+        </p>
+        <span class="code-label">script.js — onKeyDown guard</span>
+        <pre><code class="language-javascript">onKeyDown(e) {
+    if (e.repeat || !game.world.inWorld) return;
+    if (document.activeElement.tagName.toLowerCase() !== "input" &amp;&amp; document.activeElement.tagName.toLowerCase() !== "textarea") {
+        switch (e.code) {
+            // … 28 cases
+        }
+    }
+}</code></pre>
+
+        <h2 id="reference">Full key reference</h2>
+        <p>Cross-referenced against <code>BansheeFunctions.txt</code> [28] — manual quotes are paraphrased to fit the table; standout ones get their own code excerpt below.</p>
+        <table>
+          <thead><tr><th><code>e.code</code></th><th>Manual symbol</th><th>Name</th><th>What it does</th></tr></thead>
+          <tbody>
+            <tr><td><code>BracketLeft</code></td><td><kbd>è</kbd></td><td>Leave Party</td><td>Sends <code>LeaveParty</code> for your main player ("the party must have at least 2 players")</td></tr>
+            <tr><td><code>BracketRight</code></td><td><kbd>+</kbd></td><td>Join Alt</td><td>"Join a random Socket's party" — every alt without a gold stash (<code>!sockets[i].gs</code>) rejoins via its cached <code>psk</code></td></tr>
+            <tr><td><code>KeyJ</code></td><td><kbd>J</kbd></td><td>Join Alts</td><td>"The first three Sockets join your party" — loops <code>sockets[1]</code>–<code>sockets[3]</code> specifically</td></tr>
+            <tr><td><code>KeyH</code></td><td><kbd>H</kbd></td><td>Leave Alts</td><td>"All Sockets leave their parties"</td></tr>
+            <tr><td><code>KeyM</code></td><td><kbd>M</kbd></td><td>Equip Pet</td><td>"Your player and your Sockets equip their pet… allows Pressure Bug into enemy bases" — equips whichever pet <code>this.petToSpawn</code> currently points at</td></tr>
+            <tr><td><code>KeyN</code></td><td><kbd>N</kbd></td><td>Revive Pet</td><td>Toggles <code>autorevivepets</code> for player + sockets</td></tr>
+            <tr><td><code>KeyV</code></td><td><kbd>V</kbd></td><td>Sell Pet</td><td>"Your player and your Sockets sell their pet" — <code>DeleteBuilding</code> on each pet's <code>uid</code></td></tr>
+            <tr><td><code>KeyX</code></td><td><kbd>X</kbd></td><td>Upgrade All</td><td>"Your player auto upgrades all buildings, except the Gold Stash" — flips <code>upgradeall</code> and seeds <code>upgradeTicks = 9</code></td></tr>
+            <tr><td><code>KeyG</code></td><td><kbd>G</kbd></td><td>Auto Follow</td><td>"Your player auto follows enemy players" — toggles <code>autofollow</code></td></tr>
+            <tr><td><code>KeyK</code></td><td><kbd>K</kbd></td><td>Clear Chat</td><td>Toggles <code>clearchat</code> (removes <code>hud-chat-message</code> nodes every tick)</td></tr>
+            <tr><td><code>KeyL</code></td><td><kbd>L</kbd></td><td>Send Alt</td><td>"Send a Socket into the server" — <code>new Alt()</code>, see <a href="multibox.html#lifecycle">multibox lifecycle</a></td></tr>
+            <tr><td><code>KeyQ</code></td><td><kbd>Q</kbd></td><td>Switch Weapon</td><td>"Your player and your Sockets equip their next weapon" — walks the fixed order <code>Pickaxe → Spear → Bow → Bomb</code> and equips the next one each socket actually owns</td></tr>
+            <tr><td><code>KeyR</code></td><td><kbd>R</kbd></td><td>Upgrade On Alt</td><td>"Select a Building and upgrade it on a Socket. The Socket needs to have resources" — relays <code>UpgradeBuilding</code> for the selected (or "upgrade all of this type/tier") building to every socket</td></tr>
+            <tr><td><code>KeyY</code></td><td><kbd>Y</kbd></td><td>Sell On Alt</td><td>"Select a Building and sell it on a Socket. The Socket needs to have sell perms" — same selection logic as <kbd>R</kbd> but sends <code>DeleteBuilding</code>; explicitly excludes <code>GoldStash</code></td></tr>
+            <tr><td><code>KeyZ</code></td><td><kbd>Z</kbd></td><td>Auto Bow</td><td>"Your player and your Sockets auto attack" — toggles <code>autobow</code>, see <a href="userscript.html#autobow">Auto Bow</a></td></tr>
+            <tr><td><code>Minus</code></td><td><kbd>-</kbd></td><td>Place Gold Stash</td><td>Opens the placement overlay for a new <code>GoldStash</code> (<code>startPlacing</code>)</td></tr>
+            <tr><td><code>Backquote</code></td><td><kbd>`</kbd></td><td>Show Player Info</td><td>Toggles <code>showrss</code>; on disable, walks <code>window.pEntities</code> restoring every nameplate's original <code>name</code> from <code>oldName</code> so the overlay leaves no trace</td></tr>
+            <tr><td><code>Slash</code></td><td><kbd>ò</kbd> *</td><td>Mouse Move</td><td>"Your Sockets automatically move to your mouse. Disabled by default" — toggles <code>mousemove</code>; turning it off also zeroes every socket's movement packet so they don't keep walking</td></tr>
+            <tr><td><code>KeyP</code></td><td><kbd>P</kbd></td><td>Position Lock</td><td>"Your Sockets automatically stick to a set position by your mouse" — toggles <code>positionlock</code>, see <a href="multibox.html#tick-loop">multibox tick loop</a></td></tr>
+            <tr><td><code>Semicolon</code></td><td>—</td><td>WASD Movement</td><td>"Your Sockets copy your movement with the WASD keys" — toggles <code>wasd</code> (gates the <code>KeyW/A/S/D</code> handlers below)</td></tr>
+            <tr><td><code>Quote</code></td><td><kbd>à</kbd></td><td>Switch Pet</td><td>"Your player and your Sockets can switch between equipping a CARL or a Woody" — flips <code>petToSpawn</code> between <code>"PetCARL"</code>/<code>"PetMiner"</code> for the next <kbd>M</kbd> press</td></tr>
+            <tr><td><code>KeyW</code> / <code>KeyA</code> / <code>KeyS</code> / <code>KeyD</code></td><td>—</td><td>WASD relay</td><td>Active only when <code>wasd</code> is on <em>and</em> <code>mousemove</code> is off — relays directional input packets to every live socket on key-down, and zeroes them on key-up (in <code>onKeyUp</code>)</td></tr>
+            <tr><td><code>Period</code></td><td><kbd>.</kbd></td><td>Attack On Alt</td><td>"The nearest Socket to your mouse starts attacking. The Socket heals to full health for the most damage… useful for Multibox raiding"</td></tr>
+            <tr><td><code>Comma</code></td><td><kbd>,</kbd></td><td>Heal Spam</td><td>"Your player and your Sockets cast all their Heal Spells on your mouse position. Useful for blocking the vision of enemy players" — <code>CastSpell HealTowersSpell</code> at <code>mousePs</code></td></tr>
+            <tr><td><code>IntlBackslash</code></td><td><kbd>&lt;</kbd></td><td>Hit On Alt</td><td>"The nearest Socket to your mouse hits one time… alternate this on multiple Sockets and bypass the cooldown that makes towers attack you… called L Key"</td></tr>
+            <tr><td><code>KeyI</code></td><td><kbd>I</kbd></td><td>Show Wall Ranges</td><td>"Shows the range where you can't place Harvesters near enemy bases… have a 7x7 grid diameter" — proxies a click onto the game's own walkthrough button (<code>hud-FPS-restart-walkthrough[8]</code>) to flip its built-in grid overlay</td></tr>
+            <tr><td><code>KeyU</code></td><td><kbd>U</kbd></td><td>Join Delay</td><td>"Delays Sockets from joining the server… up to 15 seconds… can bypass Auto Refiller" — toggles <code>joindelay</code>, which makes new alts wait at the opcode-5 stage instead of completing their handshake immediately</td></tr>
+            <tr><td><code>AltRight</code></td><td>Alt Gr</td><td>Send Delayed Alts</td><td>"Send the Sockets you've delayed from joining the server" — releases every alt that's been waiting at the <code>opcode5Ids</code> gate, all at once</td></tr>
+            <tr><td><code>Backslash</code></td><td><kbd>ù</kbd></td><td>Session Switcher</td><td>"Toggles the menu to switch Sessions in game… you can then also switch to other VPS IPs" — only available while <code>user.connectedToId</code> is set; toggles <code>sesswitcher</code></td></tr>
+          </tbody>
+        </table>
+        <p><span class="pill">* manual lists this physical key as <kbd>ò</kbd> on AZERTY; <code>e.code</code> is layout-independent</span></p>
+
+        <h2 id="raiding">Multibox raiding: Attack/Hit On Alt</h2>
+        <p>
+          <kbd>.</kbd> (<code>Period</code>) and <kbd>&lt;</kbd> (<code>IntlBackslash</code>) are the two key binds the
+          manual flags explicitly for PvP/raiding, and they both work the same way: find whichever cached "nearest alt"
+          is closest to your cursor (<code>this.nearestAlts</code>, refreshed every tick by the
+          <a href="userscript.html#autobow">Auto Aim distance scan</a>) and fire a single, debounced action on it —
+          rather than spamming every socket at once, which would trip the game's per-tower hit-rate limit:
+        </p>
+        <span class="code-label">script.js — Period: full-heal-then-attack on the nearest alt</span>
+        <pre><code class="language-javascript">case "Period":
+    for (let i in this.nearestAlts) {
+        const oldSocket = this.nearestAlts[i];
+        if (oldSocket &amp;&amp; !oldSocket.mouseDownHit) {
+            oldSocket.mouseDownHit = 1;
+            oldSocket.sendPacket(9, { name: "EquipItem", itemName: "HealthPotion", tier: 1 });
+            oldSocket.timeout1Ticks = 1;
+            oldSocket.timeout2Ticks = 1;
+            oldSocket.timeout3Ticks = 1;
+        }
+    }
+    break;</code></pre>
+        <p>
+          Setting the three <code>timeoutNTicks</code> counters to 1 hands control to the Alt's own
+          <a href="multibox.html#tick-loop"><code>onEntityUpdate</code></a> — which counts each one up and, on
+          expiry, fires <code>mouseDown</code> (after 2 ticks), <code>mouseUp</code> (after 140 ticks), and clears
+          <code>mouseDownHit</code> (after 142 ticks). In other words, this key bind doesn't attack directly — it loads
+          a tiny three-stage timer onto the chosen alt that equips a health potion, waits, swings, waits again, then
+          resets — so a player can tap <kbd>.</kbd> across several alts in sequence and chain full-health attacks
+          without the game's tower-aggro cooldown ever catching up to any single one of them.
+        </p>
+        <span class="code-label">script.js — IntlBackslash: a single debounced hit, cooldown-bypass</span>
+        <pre><code class="language-javascript">case "IntlBackslash":
+    for (let i in this.nearestAlts) {
+        const nearestAlt = this.nearestAlts[i];
+        if (nearestAlt &amp;&amp; !nearestAlt.hasHit) {
+            nearestAlt.hasHit = true;
+            nearestAlt.hitTicks = 0;
+            nearestAlt.sendPacket(3, { mouseDown: nearestAlt.aimingYaw });
+        }
+    }
+    break;</code></pre>
+        <p>
+          Here the debounce is <code>hasHit</code>/<code>hitTicks</code>: the tick loop counts to 5 and then fires
+          <code>mouseUp</code>, clearing the flag. The manual spells out exactly why this matters: <em>"You can hit a
+          tower five times in one minute. With multiple towers, this number is divided… this alternating strategy[ is]
+          called L Key"</em> — i.e. round-robin single hits across many alts adds up to far more total damage per
+          minute than the game's per-character rate limit would allow any one of them alone.
+        </p>
+
+        <h2 id="join-delay">Join Delay — staging a wave of alts</h2>
+        <p>
+          <kbd>U</kbd> and <kbd>Alt Gr</kbd> work as a pair to implement the manual's "send several Sockets at once in
+          an instant… can bypass Auto Refiller" trick. With <code>joindelay</code> on, a freshly-spawned alt completes
+          its anti-bot handshake (opcode 5, see <a href="multibox.html#onmessage">multibox — routing the WebSocket</a>)
+          but is held at the gate — its <code>wid</code>/answer pair sits in <code>opcode5Ids</code> and it's marked
+          unverified. <kbd>Alt Gr</kbd> then walks every held alt and releases them all in the same instant:
+        </p>
+        <span class="code-label">script.js — AltRight: release every delayed Alt at once</span>
+        <pre><code class="language-javascript">case "AltRight":
+    if (!this.scripts.joindelay || Object.keys(sockets).length !== Object.keys(opcode5Ids).length) return;
+    Object.values(sockets).find((ee) => {
+        if (opcode5Ids[ee.wid] &amp;&amp; !ee.verified) {
+            const altData = opcode5Ids[ee.wid];
+            ee.sendPacket(4, { displayName: altData[0], extra: altData[1] });
+            ee.verified = true;
+        }
+    });
+    break;</code></pre>
+        <p>
+          The guard <code>Object.keys(sockets).length !== Object.keys(opcode5Ids).length</code> is a readiness check —
+          it refuses to fire until <em>every</em> currently-open socket has actually finished its anti-bot exchange and
+          has an entry in <code>opcode5Ids</code>, so a half-loaded alt can't be released into the world without its
+          display name and challenge answer ready to send.
+        </p>
+
+        <h2 id="mouse">Mouse buttons — scatter &amp; attack relay</h2>
+        <p>
+          <code>onMouseDown</code>/<code>onMouseUp</code> aren't documented as standalone key binds in the manual, but
+          they're load-bearing: right-click is the live trigger for the "scatter" evasive-movement behavior referenced
+          throughout <a href="multibox.html#tick-loop">the multibox tick loop</a> (held down → every alt scrambles;
+          released → they resume normal pathing), and left-click is a blanket attack relay that fires
+          <code>mouseDown</code>/<code>mouseUp</code> on every live socket using its own current <code>aimingYaw</code>:
+        </p>
+        <span class="code-label">script.js — onMouseDown / onMouseUp</span>
+        <pre><code class="language-javascript">onMouseDown(e) {
+    if (e.button === 2) {
+        this.scatter = true;
+        for (let i in sockets) {
+            if (sockets[i].myPlayer) sockets[i].scatter = true;
+        }
+    }
+    if (!e.button) {
+        for (let i in sockets) {
+            if (sockets[i].myPlayer) sockets[i].sendPacket(3, { mouseDown: sockets[i].aimingYaw });
+        }
+    }
+}</code></pre>
+
+        <footer class="page-footer">
+          See also: <a href="userscript.html#toggles">The toggle system</a> for how these flags persist between sessions, and <a href="multibox.html">Multibox (Sockets / Alts)</a> for the <code>Alt</code> internals every one of these key binds ultimately drives.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>

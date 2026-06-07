@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — Localhost Server</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="localhost-server">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>Localhost Server</h1>
+        <span class="subtitle"><code>zombsLocalhost.js</code> — the Express app that serves Banshee's modded client.</span>
+
+        <p>
+          This is the smallest of Banshee's three Node processes (75 lines) and the one you actually point your browser
+          at. It does four things: serve the modded client and its static assets, generate an asset manifest for texture
+          preloading, proxy the official zombs.io leaderboard, and serve the WASM anti-bot module.
+        </p>
+
+        <span class="pill accent">Express ^5.2.1</span>
+        <span class="pill">port 80 · HTTP</span>
+        <span class="pill">no WebSocket</span>
+
+        <h2>Static serving &amp; entry point</h2>
+        <p>
+          Everything under <code>public/</code> (the client bundle, <code>app.js</code>, <code>script.js</code>,
+          <code>pixi.js</code>, CSS, ~1,000 textures) is served as-is via <code>express.static</code>; the bare
+          <code>/</code> route returns <code>client.html</code> directly from the project root rather than from
+          <code>public/</code>:
+        </p>
+
+        <span class="code-label">zombsLocalhost.js</span>
+        <pre><code class="language-javascript">const app = express();
+app.use(express.static("public"));
+
+app.get("/", (req, res) => {
+    const options = { root: path.join(__dirname) };
+    res.sendFile("client.html", options);
+});
+
+app.get("/zombs_wasm.wasm", (req, res) => {
+    const options = { root: path.join(__dirname) };
+    res.sendFile("zombs_wasm.wasm", options);
+});
+
+app.listen(80);</code></pre>
+
+        <h2>Texture manifest generation</h2>
+        <p>
+          <code>client.html</code> preloads roughly a thousand custom textures before letting you into the game
+          (<code>window.gameTexturePreloadPromise = fetch("/manifest.json")…</code>). Rather than maintaining that list
+          by hand, the server walks <code>public/images</code> recursively at request time and returns every image file
+          it finds, with <code>Cache-Control: no-store</code> so the manifest always reflects what's actually on disk:
+        </p>
+
+        <span class="code-label">zombsLocalhost.js — recursive asset discovery</span>
+        <pre><code class="language-javascript">const imagesRoot = path.join(__dirname, "public", "images");
+const getPictureAssets = (directory = imagesRoot) => {
+    const assets = [];
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const fullPath = path.join(directory, entry.name);
+        if (entry.isDirectory()) {
+            assets.push(...getPictureAssets(fullPath));
+        } else if (/\.(svg|png|ico)$/i.test(entry.name)) {
+            const relativePath = path.relative(path.join(__dirname, "public"), fullPath).replace(/\\/g, "/");
+            assets.push(`./${relativePath}`);
+        }
+    }
+    return assets;
+}
+
+app.get("/manifest.json", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json(getPictureAssets());
+});</code></pre>
+
+        <h2>Leaderboard proxy</h2>
+        <p>
+          Because the modded client runs on <code>localhost</code>, it can't fetch <code>zombs.io/leaderboard/data</code>
+          directly without running into CORS — so the server fetches it server-side and hands the JSON back. It validates
+          the <code>category</code>/<code>time</code> query params against an allow-list, caches each combination for 60
+          seconds in memory, and aborts the upstream request after 5 seconds:
+        </p>
+
+        <span class="code-label">zombsLocalhost.js — proxy with caching &amp; timeout</span>
+        <pre><code class="language-javascript">const leaderboardCache = new Map();
+const leaderboardCategories = new Set(["wave", "score"]);
+const leaderboardTimes = new Set(["24h", "7d", "all"]);
+
+app.get("/zombs-leaderboard", async (req, res) => {
+    const category = leaderboardCategories.has(req.query.category) ? req.query.category : "wave";
+    const time = leaderboardTimes.has(req.query.time) ? req.query.time : "24h";
+    const cacheKey = `${category}:${time}`;
+    const cached = leaderboardCache.get(cacheKey);
+    res.set("Cache-Control", "no-store");
+    if (cached &amp;&amp; Date.now() - cached.createdAt &lt; 60000) {
+        res.json(cached.data);
+        return;
+    }
+    try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        const response = await fetch(`https://zombs.io/leaderboard/data?category=${category}&amp;time=${time}`, {
+            headers: {
+                "Accept": "application/json",
+                "User-Agent": "&lt;redacted — see note below&gt;"
+            },
+            signal: controller.signal
+        });
+        clearTimeout(timeout);
+        if (!response.ok) {
+            res.status(response.status).json({ status: "error", parties: [] });
+            return;
+        }
+        const data = await response.json();
+        leaderboardCache.set(cacheKey, { createdAt: Date.now(), data });
+        res.json(data);
+    } catch (error) {
+        res.status(502).json({ status: "error", parties: [] });
+    }
+});</code></pre>
+
+        <div class="warning">
+          <p>
+            <strong>Source note:</strong> the shipped file hard-codes a racial slur as the literal value of the
+            <code>"User-Agent"</code> header in this handler. It has been replaced with
+            <code>&lt;redacted — see note below&gt;</code> in the excerpt above so it isn't reproduced here. This is a
+            property of Banshee's own source code (<code>zombsLocalhost.js</code>, around the
+            <code>/zombs-leaderboard</code> route) — flagged for transparency, not something this documentation endorses
+            or recommends carrying forward into any fork.
+          </p>
+        </div>
+
+        <h2>What's <em>not</em> here</h2>
+        <p>
+          Notice what this server <em>doesn't</em> do: no WebSocket server, no game-protocol handling, no bot logic. All
+          of that lives in the other two processes — <a href="sessions.html">Session Saver</a> (port 8090) and
+          <a href="sockets-server.html">Socket Server</a> (port 8100) — which the modded client connects to directly
+          once it loads. This server's only job is to get the client bundle, its assets, and the WASM module into your
+          browser.
+        </p>
+
+        <footer class="page-footer">
+          See also: <a href="architecture.html">How Banshee Is Built</a> for how this fits into the bigger picture, and
+          <a href="sessions.html">Session Saver</a> for the server that actually runs bots.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>

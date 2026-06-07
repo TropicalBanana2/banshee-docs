@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — How Banshee Is Built</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="architecture">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>How Banshee Is Built</h1>
+        <span class="subtitle">Three Node.js processes and a heavily modified game client, talking over WebSockets.</span>
+
+        <p>
+          Banshee isn't a single userscript — it's a small <em>stack</em>. A self-hosted copy of the zombs.io client
+          (served by a tiny Express app) is paired with two purpose-built backend servers that exist purely to keep bots
+          alive. Understanding how these four pieces connect makes the rest of the documentation much easier to follow.
+        </p>
+
+        <h2>The four processes</h2>
+
+        <table>
+          <tr><th>Process</th><th>File</th><th>Role</th><th>Listens on</th></tr>
+          <tr>
+            <td><strong>Localhost server</strong></td>
+            <td><code>zombsLocalhost.js</code></td>
+            <td>Express app. Serves the modded client (<code>client.html</code>, <code>script.js</code>, <code>app.js</code>, …),
+            proxies the live zombs.io leaderboard, and serves the texture manifest + WASM module.</td>
+            <td><code>:80</code> (HTTP)</td>
+          </tr>
+          <tr>
+            <td><strong>Modded client</strong></td>
+            <td><code>client.html</code> / <code>public/script.js</code></td>
+            <td>The actual game client plus Banshee's overlay (<code>window.ban = new Script()</code>): settings menu,
+            automation toggles, chat-command interpreter, and the in-browser multibox (<code>Alt</code>) system.</td>
+            <td>— (runs in your browser)</td>
+          </tr>
+          <tr>
+            <td><strong>Session Saver</strong></td>
+            <td><code>zombsSessions.js</code></td>
+            <td>Hosts fully headless, persistent bots ("Sessions"). Each is a <code>Bot</code> instance that connects
+            directly to a zombs.io game server, runs its own copy of the automation tick loop, and can be "attached to"
+            and remote-controlled from the browser client.</td>
+            <td><code>:8090</code> (WebSocket)</td>
+          </tr>
+          <tr>
+            <td><strong>Socket Server</strong></td>
+            <td><code>zombsSockets.js</code></td>
+            <td>A small pool of WebAssembly modules that solve the game's anti-bot "blend field" challenge
+            (opcodes 5/10) on behalf of in-browser <code>Alt</code>s, which can't run the WASM solver themselves.</td>
+            <td><code>:8100</code> (WebSocket)</td>
+          </tr>
+        </table>
+
+        <div class="note">
+          <p>
+            Both backend servers load the same <code>zombs_wasm.wasm</code> module and carry an essentially identical
+            copy of the WASM glue code (<code>wasmmodule()</code>, <code>decodeBlendInternal</code>,
+            <code>onDecodeOpcode5</code>, <code>finalizeOpcode10</code>) — Banshee evidently extracted the anti-bot
+            solver from the official client bundle once and reused it in both places.
+          </p>
+        </div>
+
+        <h2>1. The localhost server — what gets served</h2>
+        <p>
+          <code>zombsLocalhost.js</code> is a deliberately small Express app. It serves the client bundle from
+          <code>./public</code>, fronts the official leaderboard so the client doesn't have to deal with CORS, and hands
+          back the WASM binary and a generated asset manifest:
+        </p>
+
+        <span class="code-label">zombsLocalhost.js (excerpt)</span>
+        <pre><code class="language-javascript">app.get("/manifest.json", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json(getPictureAssets());     // recursively lists every .svg/.png/.ico under public/images
+});
+
+app.get("/zombs-leaderboard", async (req, res) => {
+    const category = leaderboardCategories.has(req.query.category) ? req.query.category : "wave";
+    const time = leaderboardTimes.has(req.query.time) ? req.query.time : "24h";
+    const cacheKey = `${category}:${time}`;
+    const cached = leaderboardCache.get(cacheKey);
+    res.set("Cache-Control", "no-store");
+    if (cached && Date.now() - cached.createdAt < 60000) {
+        res.json(cached.data);
+        return;
+    }
+    // … fetches https://zombs.io/leaderboard/data?category=…&time=… with a 5s abort timeout,
+    //    caches the JSON response for 60 seconds, and proxies it back …
+});
+
+app.get("/zombs_wasm.wasm", (req, res) => res.sendFile("zombs_wasm.wasm", { root: __dirname }));
+app.get("/", (req, res) => res.sendFile("client.html", { root: __dirname }));
+
+app.listen(80);</code></pre>
+
+        <p>
+          Two things worth noting: the leaderboard proxy exists purely so the modded client (running on
+          <code>localhost</code>) can pull live zombs.io leaderboard data without hitting a cross-origin wall — with a
+          60-second in-memory cache to avoid hammering the upstream API — and the manifest endpoint is what lets
+          <code>script.js</code> preload all ~1,000 custom textures up front
+          (<code>window.gameTexturePreloadPromise</code> in <code>client.html</code>).
+        </p>
+        <div class="warning">
+          <p>
+            <strong>Heads up:</strong> the shipped <code>zombs-leaderboard</code> handler hard-codes a slur as the
+            outbound <code>User-Agent</code> string. That's a property of Banshee's source, not this documentation —
+            it's called out here (and redacted in the excerpt on <a href="localhost-server.html">the Localhost Server page</a>)
+            so nobody copies it forward by accident.
+          </p>
+        </div>
+        <p>See <a href="localhost-server.html">Localhost Server</a> for the full file.</p>
+
+        <h2>2. The wire protocol — opcodes, RPCs, and inputs</h2>
+        <p>
+          Every WebSocket connection in this stack — the real game connection, a Session's connection, a Socket's
+          connection, even the browser's connection <em>back</em> to the Session Saver — speaks the same binary
+          packet format the live game uses. Banshee's own copy of the codec (<code>BinCodec</code> in
+          <code>zombsSessions.js</code>) names the opcodes it cares about:
+        </p>
+
+        <span class="code-label">zombsSessions.js — packet opcodes</span>
+        <pre><code class="language-javascript">const packetIds = {
+    0: "PACKET_ENTITY_UPDATE",
+    1: "PACKET_PLAYER_COUNTER_UPDATE",
+    2: "PACKET_SET_WORLD_DIMENSIONS",
+    3: "PACKET_INPUT",
+    4: "PACKET_ENTER_WORLD",
+    5: "PACKET_PRE_ENTER_WORLD",
+    6: "PACKET_ENTER_WORLD2",
+    7: "PACKET_PING",
+    9: "PACKET_RPC",
+    // …and the name → id reverse mapping
+};</code></pre>
+
+        <p>Everything a bot (or the real client) <em>does</em> reduces to one of three things, mirroring the pattern
+        described in <code>zombscontext/03-userscripts.md</code>:</p>
+        <ul>
+          <li><strong>RPC (opcode 9)</strong> — a named action: <code>MakeBuilding</code>, <code>UpgradeBuilding</code>, <code>BuyItem</code>, <code>SendChatMessage</code>, <code>JoinPartyByShareKey</code>, …</li>
+          <li><strong>Input (opcode 3)</strong> — movement / aim / attack: <code>{ up: 1 }</code>, <code>{ mouseDown: yaw }</code>, <code>{ space: 1 }</code>, …</li>
+          <li><strong>Entity update (opcode 0)</strong> — the server pushing the world state to the client at ~20 ticks/second; this is the heartbeat every bot's automation loop hangs off of.</li>
+        </ul>
+        <p>
+          A <code>Bot</code> (in the Session Saver) and an <code>Alt</code> (in the browser) each keep their <em>own</em>
+          instance of this codec and decode/encode packets exactly like the real client does — see
+          <code>this.codec = new BinCodec()</code> in <code>Bot</code>'s constructor and the analogous
+          <code>codec</code> field on <code>Alt</code>.
+        </p>
+
+        <h2 id="anti-bot">3. The anti-bot handshake — opcodes 5 and 10, and the WASM solver</h2>
+        <p>
+          zombs.io gates new connections behind a "blend field" challenge: the server sends an opcode-5 packet, the
+          client must run it through a WASM routine to produce a response, and a follow-up opcode-10 round trip
+          finalizes the handshake. <code>zombscontext/04-localhost-client.md</code> calls this the
+          <strong>MBF/WASM anti-bot solver</strong> (<code>_MakeBlendField</code>) — Banshee extracted that exact
+          routine from the shipped client and ships its own copy as <code>zombs_wasm.wasm</code>, wrapped by an
+          identical <code>wasmmodule()</code> helper in <em>both</em> backend servers:
+        </p>
+
+        <span class="code-label">zombsSessions.js / zombsSockets.js — solving the challenge</span>
+        <pre><code class="language-javascript">Module.onDecodeOpcode5 = (blended, hostname, callback) => {
+    Module.blended = blended;
+    Module.hostname = hostname;
+    if (!Module.ready) {
+        return (Module.opcode5Callback = callback);
+    }
+    Module.asm.j(255, 140);
+    const decoded = Module.decodeBlendInternal(blended);
+    const mcs = Module.asm.j(187, 22);
+    const opcode6Data = [6];
+    for (let i = 0; i < 16; i++) {
+        opcode6Data.push(Module.HEAPU8[mcs + i]);
+    }
+    callback({ 5: decoded, 6: new Uint8Array(opcode6Data) });
+}
+
+Module.finalizeOpcode10 = (blended) => {
+    const decoded = Module.decodeBlendInternal(blended);
+    const list = new Uint8Array(decoded);
+    const data = [10];
+    for (let i = 0; i < decoded.byteLength; i++) data.push(list[i]);
+    return new Uint8Array(data);
+}</code></pre>
+
+        <p>
+          The <code>cstr()</code> shim inside <code>wasmmodule()</code> is the interesting part — it's how the WASM
+          module's calls into "browser" globals get faked inside Node.js, by pattern-matching the strings the module
+          asks for and returning canned answers:
+        </p>
+
+        <span class="code-label">zombsSessions.js — faking a browser environment for the WASM module</span>
+        <pre><code class="language-javascript">const cstr = (str) => {
+    if (str.startsWith('typeof window === "undefined" ? 1 : 0')) return 0;
+    if (str.startsWith("typeof process !== 'undefined' ? 1 : 0")) return 0;
+    if (str.startsWith("Game.currentGame.network.connected ? 1 : 0")) return 1;
+    if (str.startsWith("Game.currentGame.network.connectionOptions.ipAddress")) return Module.hostname;
+    if (str.startsWith("Game.currentGame.world.myUid === null ? 0 : Game.currentGame.world.myUid")) return ((uid++) ? 0 : 1);
+    if (str.startsWith('document.getElementById("hud").children.length')) return 24;
+}</code></pre>
+
+        <p>
+          In other words: the WASM solver was written assuming it runs inside the real browser game (it literally probes
+          for <code>window</code>, <code>Game.currentGame</code>, and DOM nodes), and Banshee's wrapper answers those
+          probes with hard-coded values so the same binary will instantiate and run happily inside a headless Node
+          process.
+        </p>
+
+        <p>This handshake plays out slightly differently for the two kinds of extra characters:</p>
+        <ul>
+          <li>
+            A <strong>Session</strong> (<code>Bot</code> in the Session Saver) runs the WASM module <em>itself</em> —
+            it lazily creates one with <code>this.Module = wasmmodule()</code> the first time it sees an opcode-5 packet.
+          </li>
+          <li>
+            A <strong>Socket / Alt</strong> running in the browser <em>can't</em> instantiate the module locally
+            (browser sandboxing / bundle size), so it forwards the raw challenge bytes to the <strong>Socket Server</strong>,
+            which keeps a small pool of pre-instantiated WASM modules — one per active alt — and relays the solved
+            response back over its own connection. See <a href="sockets-server.html">Socket Server</a> for that relay.
+          </li>
+        </ul>
+
+        <h2 id="session-attach">4. How a "session" gets from the server to your screen</h2>
+        <p>
+          The most architecturally interesting trick in Banshee is how a fully headless <code>Bot</code> running on a
+          remote machine can be "opened" in your browser and look — and be controllable — exactly like a normal game
+          session. The flow is:
+        </p>
+        <ol>
+          <li>The browser's <code>User</code> class (in <code>client.html</code>) opens a WebSocket to the Session Saver and authenticates with a shared <em>salt</em> (<code>salt,&nbsp;&nbsp;;&lt;password&gt;</code>).</li>
+          <li>It asks to <code>verify</code> a session ID. The server marks that connection as belonging to that session and immediately ships down a <strong>full state snapshot</strong> — <code>session.getSyncNeeds()</code> — covering buildings, entities, inventory, party info, day/night cycle, the codec's internal lookup tables, everything needed to "resume" mid-game.</li>
+          <li>The client's <code>applyVerifyData(data)</code> handler replays that snapshot through the normal game-message pipeline (<code>onMessage2</code>) as if the server had just sent it, swaps <code>game.network.sendPacket</code> to route through the relay instead of a real socket, and the player is suddenly "in" that session's world.</li>
+          <li>From then on, packets are tunnelled: input/RPC packets the player sends get prefixed with a routing byte (<code>1</code> = forward to the Bot, <code>2</code> = raw buffer) and relayed to the Bot's real connection; entity/RPC updates from the Bot are mirrored straight back to every attached browser.</li>
+        </ol>
+
+        <span class="code-label">client.html — replaying a session snapshot into the live game UI</span>
+        <pre><code class="language-javascript">applyVerifyData(data) {
+    const codec = codecJSON;
+    for (let i in codec) game.network.codec[i] = codec[i];
+    // … restore sortedUidsByType / removedEntitiesObj / flags …
+
+    game.network.socket = { readyState: 1 };
+    game.network.socket.send = (e) => this.sendBuffer(new Uint8Array(e));
+    game.network.sendPacket = (e, t) => {
+        if (e === 4 || e === 5 || e === 6 || e === 7) return;   // skip handshake-only opcodes
+        this.sendPacket(e, t);
+    }
+    game.options.serverId = data.serverId;
+    game.network.connectionOptions = serverObj[data.serverId];
+
+    for (let i = 0; i < data.syncNeeds.length; i++) onMessage2(data.syncNeeds[i]);
+    // … replay chat history, inventory, the entity snapshot, local buildings …
+
+    document.title = `BAN_SESSION #${this.connectedToId} - ${ban.players}, ${Object.keys(window.socketsByUid).length}`;
+}</code></pre>
+
+        <p>
+          And the corresponding server-side relay — every packet from a verified browser connection is either
+          forwarded straight to the Bot's live socket (opcode <code>1</code>) or sent as a raw buffer (opcode
+          <code>2</code>), with a few safety checks (item-buy de-duplication, chat/party-name length limits) applied
+          inline:
+        </p>
+
+        <span class="code-label">zombsSessions.js — relaying browser → Bot</span>
+        <pre><code class="language-javascript">if (x[0] === 1 && ws.isVerified && session) {
+    x = x.slice(1);
+    const opcode = x[0];
+    if (opcode === 9) {
+        const data = session.codec.decode(x);
+        if (data.name === "BuyItem" && data.response.tier === 1) {
+            if (data.response.itemName === "PetCARL" || data.response.itemName === "PetMiner") return;
+            if (data.response.itemName === "Pickaxe" && session.inventory.Pickaxe) return;
+            // … same de-dup guard for Spear / Bow / Bomb …
+        }
+        if (data.name === "SetPartyName" && !(encode(data.response.partyName).length <= 49)) return;
+        if (data.name === "SendChatMessage" && !(encode(data.response.message).length <= 249)) return;
+    }
+    session.ws.send(x);
+    return;
+}
+if (x[0] === 2 && ws.isVerified) {
+    if (!session) return;
+    if (session.ws.readyState === 1) session.ws.send(x.slice(1));
+    return;
+}</code></pre>
+
+        <p>
+          Everything past the handshake and relay layer is just two parallel copies of the same automation logic —
+          one running headless server-side as <code>Bot.onEntitiesUpdateHandler</code>, the other running in-browser as
+          <code>Alt.onEntityUpdate</code>. See <a href="sessions.html">Session Saver</a> and
+          <a href="multibox.html">Multibox (Sockets / Alts)</a> respectively.
+        </p>
+
+        <h2>Connection map</h2>
+        <pre><code class="language-text">┌─────────────────────┐        HTTP :80         ┌──────────────────────────┐
+│   Your Browser      │ ──────────────────────▶ │   zombsLocalhost.js      │
+│  (client.html +     │   serves client.html,   │   (Express, port 80)     │
+│   script.js,        │   script.js, app.js,    │   • static file serving  │
+│   window.ban)       │   manifest, .wasm       │   • leaderboard proxy    │
+└─────────┬───────────┘                         └──────────────────────────┘
+          │
+          │ wss:// (real game protocol)                ┌─────────────────────────┐
+          ├───────────────────────────────────────────▶│   zombs.io game servers │
+          │                                             └─────────────────────────┘
+          │ ws:// localhost:8100  (per in-browser Alt)
+          ├───────────────────────────────────────────▶┌──────────────────────────┐
+          │            opcode 5 / 10 challenge bytes   │  zombsSockets.js         │
+          │◀───────────────────────────────────────────│  (WS, port 8100)         │
+          │            solved response                 │  pool of WASM modules    │
+          │                                             └──────────────────────────┘
+          │ ws:// host:8090  (User → Session relay)
+          └───────────────────────────────────────────▶┌──────────────────────────┐
+                       attach / verify / relay         │  zombsSessions.js        │
+                  ◀──────────────────────────────────  │  (WS, port 8090)         │
+                    full state snapshot, live mirror   │  • class Bot (1 per      │
+                                                        │    headless session)     │
+                                                        │  • own WASM solver copy  │
+                                                        │  • talks directly to     │
+                                                        │    zombs.io game servers │
+                                                        └──────────────────────────┘
+</code></pre>
+
+        <footer class="page-footer">
+          Next: <a href="userscript.html">The In-Game Script</a> — how <code>script.js</code> turns this connection into
+          a settings menu and a pile of automations.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>

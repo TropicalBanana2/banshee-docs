@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — The In-Game Script</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="userscript">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>The In-Game Script</h1>
+        <span class="subtitle"><code>public/script.js</code> — the ~4,900-line overlay that turns the modded client into Banshee.</span>
+
+        <p>
+          <code>script.js</code> is loaded straight after the official client bundle and instantiates a single global,
+          <code>window.ban = new Script()</code>, at the very bottom of the file. Everything described on this page —
+          the settings menu, every automation toggle, the chat-command interpreter, even the in-browser multibox system
+          covered on the <a href="multibox.html">Multibox</a> page — lives inside that one object.
+        </p>
+
+        <div class="toc-quick">
+          <a href="#wiring">Boot &amp; wiring</a>
+          <a href="#toggles">The toggle system</a>
+          <a href="#menu">Settings menu</a>
+          <a href="#render">Render tab</a>
+          <a href="#defense">Defense automations</a>
+          <a href="#base">Base automations</a>
+          <a href="#multibox-tab">Multibox tab</a>
+          <a href="#pets">Pets</a>
+        </div>
+
+        <h2 id="wiring">Boot &amp; wiring</h2>
+        <p>
+          Following the exact pattern documented in <code>zombscontext/03-userscripts.md</code>, the <code>Script</code>
+          constructor waits for <code>window.game</code> to be live, then hooks the three things every Banshee feature is
+          built on: a per-tick handler (opcode 0), an RPC handler (opcode 9), and an interception of the world-enter
+          event (opcode 4) plus the client's own <code>sendRpc</code> (used to read outgoing chat messages for the
+          command interpreter):
+        </p>
+
+        <span class="code-label">script.js — class Script constructor (excerpt)</span>
+        <pre><code class="language-javascript">class Script {
+    constructor() {
+        // …
+        game.network.addPacketHandler(4, this.onEnterWorld.bind(this));
+        game.network.addPacketHandler(9, this.onRpc.bind(this));
+        game.network.addPacketHandler(0, this.onEntityUpdate.bind(this));
+
+        document.addEventListener("keydown", this.onKeyDown.bind(this));
+        document.addEventListener("keyup", this.onKeyUp.bind(this));
+        document.addEventListener("mousedown", this.onMouseDown.bind(this));
+        document.addEventListener("mouseup", this.onMouseUp.bind(this));
+
+        const originalSendRpc = game.network.sendRpc.bind(game.network);
+        game.network.sendRpc = (rpc) => {
+            this.onSendRpc(rpc);          // chat-command interpreter hooks in here
+            return originalSendRpc(rpc);
+        };
+
+        this.scripts = new Scripts();      // every toggle, with its default value
+        this.harvesters = new Map();
+        this.rebuilder = new Map();         // !record / Auto Build saved-base state
+        this.reupgrader = new Map();        // !record / Auto Upgrade saved-tier state
+        // … inactiveRebuilder / inactiveReupgrader mirror these for "buildings currently missing/under-tier"
+
+        this.createScriptMenu();
+        this.enableDraggableSettingsMenu();
+        this.createVpsSessionPanel();
+        this.createZombsLeaderboardPanel();
+        this.installScoreLoggerRpcHandlers();
+    }
+}
+// …
+window.ban = new Script();</code></pre>
+
+        <p>
+          That <code>harvesterTicks</code> table is worth calling out — it's the timing data behind <strong>AHRC</strong>
+          (Auto Harvester Resource Collector, see <a href="#ahrc">below</a>): each harvester tier deposits and collects
+          on a different cadence as it gets more efficient at converting gold into wood/stone:
+        </p>
+
+        <span class="code-label">script.js — per-tier harvester cadence</span>
+        <pre><code class="language-javascript">this.harvesterTicks = [
+    { tick: 0, resetTick: 31, deposit: 0.4, tier: 1 },
+    { tick: 0, resetTick: 29, deposit: 0.6, tier: 2 },
+    { tick: 0, resetTick: 27, deposit: 0.7, tier: 3 },
+    { tick: 0, resetTick: 24, deposit: 1,   tier: 4 },
+    { tick: 0, resetTick: 22, deposit: 1.2, tier: 5 },
+    { tick: 0, resetTick: 20, deposit: 1.2, tier: 6 },
+    { tick: 0, resetTick: 18, deposit: 2.4, tier: 7 },
+    { tick: 0, resetTick: 16, deposit: 3,   tier: 8 }
+];</code></pre>
+
+        <h2 id="toggles">The toggle system</h2>
+        <p>
+          Every automation in Banshee is, at its core, a boolean flag on a single object. <code>class Scripts</code> just
+          declares ~38 of them with their defaults — only <code>autoheal</code> and <code>autorespawn</code> start
+          enabled, everything else starts off:
+        </p>
+
+        <span class="code-label">script.js — class Scripts (defaults, excerpt)</span>
+        <pre><code class="language-javascript">class Scripts {
+    constructor() {
+        this.autoheal = true;
+        this.autorespawn = true;
+        this.autobow = false;
+        this.autospear = false;
+        this.autoshield = false;
+        this.autoaim = false;
+        this.autotimeout = false;
+        this.autopetheal = false;
+        this.autopetpotion = false;
+        this.autorevivepets = false;
+        this.autoevolvepets = false;
+        this.autobuild = false;
+        this.autoupgrade = false;
+        this.upgradeall = false;
+        this.sellall = false;
+        this.uth = false;
+        this.towerheal = false;
+        this.autorefiller = false;
+        this.mousemove = false;
+        this.positionlock = false;
+        this.wasd = false;
+        this.autofollow = false;
+        this.ahrc = false;
+        this.chatspam = false;
+        this.clearchat = false;
+        this.showrss = false;
+        // … walls3x3 / walls5x5 / walls7x7 / walls9x9 / harvs4x4 / harvs8x8 / xkey / joindelay / sas …
+    }
+}</code></pre>
+
+        <p>
+          Toggling one of these on is rarely <em>just</em> a flag flip, though — <code>setScriptToggle(key, enabled)</code>
+          is the chokepoint that handles all the bookkeeping a toggle needs: mutual exclusion between conflicting modes,
+          rebuilding the rebuild/upgrade maps, cleaning up DOM overlays, and resetting related counters:
+        </p>
+
+        <span class="code-label">script.js — setScriptToggle (excerpt)</span>
+        <pre><code class="language-javascript">setScriptToggle(key, enabled) {
+    this.scripts[key] = enabled;
+
+    // Wall/harvester "spam placement" toggles are mutually exclusive — turning
+    // one on turns the others off so MakeBuilding interception doesn't fight itself.
+    if (enabled && ["walls3x3", "walls5x5", "walls7x7", "walls9x9"].includes(key)) {
+        for (const other of ["walls3x3", "walls5x5", "walls7x7", "walls9x9"]) {
+            if (other !== key) this.scripts[other] = false;
+        }
+    }
+    if (enabled && ["harvs4x4", "harvs8x8"].includes(key)) {
+        for (const other of ["harvs4x4", "harvs8x8"]) {
+            if (other !== key) this.scripts[other] = false;
+        }
+    }
+
+    if (key === "autobuild") {
+        this.rebuilder.clear();
+        this.inactiveRebuilder.clear();
+        if (enabled && this.gs) {
+            // … repopulate from the currently saved base (see !record on the Commands page) …
+        }
+    }
+    if (key === "autoupgrade") {
+        this.reupgrader.clear();
+        this.inactiveReupgrader.clear();
+        // … same pattern, keyed by saved tiers instead of building types …
+    }
+
+    if (key === "showrss" && !enabled) {
+        // … remove the on-screen player-info overlay it created …
+    }
+    if (key === "mousemove" && !enabled) {
+        // … stop relaying cursor position to sockets …
+    }
+}</code></pre>
+
+        <h2 id="menu">Settings menu</h2>
+        <p>
+          <code>createScriptMenu()</code> defines the entire UI as a declarative schema — four tabs, each broken into
+          titled sections of <code>[toggleKey, label]</code> pairs. The renderer walks this structure to build the
+          actual DOM, so adding a new automation to the menu is just adding a row here (plus, of course, the logic that
+          backs it):
+        </p>
+
+        <span class="code-label">script.js — createScriptMenu tab schema (excerpt)</span>
+        <pre><code class="language-javascript">const tabs = [
+    { id: "localhost", title: "Localhost", sections: [
+        { title: "Defense", items: [
+            ["autoheal", "Auto Heal"], ["autobow", "Auto Bow"], ["autospear", "Auto Spear"],
+            ["autoshield", "Auto Shield"], ["autoaim", "Auto Aim"], ["autotimeout", "Auto Timeout"]
+        ]},
+        { title: "Pets", items: [
+            ["autopetheal", "Pet Heal"], ["autopetpotion", "Buy Pet Potion"],
+            ["autorevivepets", "Revive Pets"], ["autoevolvepets", "Evolve Pets"]
+        ]},
+        { title: "Base", items: [
+            ["autobuild", "Auto Build"], ["autoupgrade", "Auto Upgrade"], ["upgradeall", "Upgrade All"],
+            ["sellall", "Sell All"], ["uth", "UTH"], ["towerheal", "Tower Heal"], ["autorefiller", "Auto Refiller"]
+        ]},
+        { title: "Placement", items: [
+            ["walls3x3", "3x3 Walls"], ["walls5x5", "5x5 Walls"], ["walls7x7", "7x7 Walls"], ["walls9x9", "9x9 Walls"],
+            ["harvs4x4", "4x4 Harvesters"], ["harvs8x8", "8x8 Harvesters"]
+        ]},
+        { title: "Multibox", items: [
+            ["mousemove", "Mouse Move"], ["positionlock", "Position Lock"], ["wasd", "WASD"], ["autofollow", "Auto Follow"]
+        ]},
+        { title: "Tools", items: [ /* chat spam, clear chat, show player info, … */ ] }
+    ]},
+    { id: "sessions", title: "Sessions", session: true, sections: [
+        /* mirrors Localhost, but every row is an [eXX, dXX] command pair relayed to a Session — see Chat Commands */
+    ]},
+    { id: "statistics", title: "Statistics", statistics: true, sections: [] },
+    { id: "render",     title: "Render",     render: true,     sections: [] }
+];</code></pre>
+
+        <p>
+          The <strong>Sessions</strong> tab is the visual mirror of the Localhost tab — same categories, same labels —
+          but instead of flipping a local <code>this.scripts[key]</code> flag, each control sends an
+          <code>e&lt;cmd&gt;</code>/<code>d&lt;cmd&gt;</code> pair (e.g. <code>eab</code>/<code>dab</code> for Auto Build)
+          through <code>user.sendMessage()</code> to the attached Session Saver connection, which flips the equivalent
+          flag on the headless <code>Bot</code>. See <a href="sessions.html#commands">Session Saver → command relay</a>.
+        </p>
+
+        <h2 id="render">Render tab</h2>
+        <p>
+          The Render tab is a thin, persistent wrapper around the game's own FPS/graphics menu. <code>getRenderActions()</code>
+          returns a declarative list of <code>{ id, label, section, includes, excludes }</code> entries that map a
+          friendly toggle to one or more of the underlying buttons in that menu — <code>includes</code>/<code>excludes</code>
+          let one Banshee toggle drive several native settings at once (or specifically avoid disturbing others). State
+          is persisted to <code>localStorage.zombsRenderStates</code> so your render preferences survive a reload:
+        </p>
+
+        <span class="code-label">script.js — render action shape &amp; persistence</span>
+        <pre><code class="language-javascript">getRenderActions() {
+    return [
+        { id: "hideZombies", label: "Hide Zombies", section: "Entities",
+          includes: ["Zombie"], excludes: [] },
+        { id: "hideProjectiles", label: "Hide Projectiles", section: "Entities",
+          includes: ["Arrow", "Cannonball", "Spear"], excludes: [] },
+        // … dozens more, covering players, pets, particles, terrain detail, UI panels …
+    ];
+}
+
+getSavedRenderStates() {
+    try { return JSON.parse(localStorage.zombsRenderStates || "{}"); } catch { return {}; }
+}
+setSavedRenderState(id, on) {
+    const states = this.getSavedRenderStates();
+    states[id] = on;
+    localStorage.zombsRenderStates = JSON.stringify(states);
+}
+
+// toggleRenderActionById() flips the saved state and calls handleRenderAction(),
+// which clicks through to the matching native FPS-menu button(s);
+// applySavedRenderStates() replays everything on boot; syncRenderButtons()
+// keeps the Banshee UI in sync if the native menu changes underneath it.</code></pre>
+
+        <h2 id="defense">Defense automations</h2>
+        <p>
+          These all live inline inside the giant per-tick handler, <code>onEntityUpdate(data)</code> — the single
+          function that does almost everything in <code>script.js</code> (it runs ~20 times a second, on every
+          entity-update packet). A few representative excerpts:
+        </p>
+
+        <h3 id="autoheal">Auto Heal — <span class="pill green">Auto Heal</span></h3>
+        <p><em>"Auto heal your player and Sockets at a low HP."</em> Watches health as a percentage, and when it dips to
+        20% or below, equips and buys a Health Potion (gated by a one-shot flag so it doesn't spam the RPC every tick):</p>
+        <span class="code-label">script.js — onEntityUpdate: autoheal</span>
+        <pre><code class="language-javascript">if (this.scripts.autoheal && me.health > 0 && (me.health / me.maxHealth) * 100 &lt;= 20) {
+    if (!this.healTimeout) {
+        this.healTimeout = true;
+        game.network.sendRpc({ name: "EquipItem", itemName: "HealthPotion", tier: 1 });
+        game.network.sendRpc({ name: "BuyItem", itemName: "HealthPotion", tier: 1 });
+    }
+} else if (this.healTimeout) {
+    this.healTimeout = false;
+}</code></pre>
+
+        <h3 id="autobow">Auto Bow / Auto Aim — <span class="pill green">Auto Bow</span> <span class="pill green">Auto Aim</span></h3>
+        <p>
+          <em>"Auto attack for your player and Sockets"</em> / <em>"Aimbot for your player and Sockets."</em> Auto Aim
+          finds the nearest hostile party-less player via <code>atan2</code> and continuously aims at them; Auto Bow
+          fires using whatever the equipped weapon needs — held <code>mouseDown</code> for melee weapons, or a
+          <code>space</code> press/release pulse for the Bow:
+        </p>
+        <span class="code-label">script.js — onEntityUpdate: autoaim + autobow (condensed)</span>
+        <pre><code class="language-javascript">// autoaim: track the nearest enemy player
+for (const e of game.world.entities.values()) {
+    const t = e.targetTick;
+    if (t.model !== "GamePlayer" || t.partyId === game.ui.playerPartyId || t.dead) continue;
+    const d = Math.hypot(t.position.x - me().x, t.position.y - me().y);
+    if (d &lt; nearestDist) { nearestDist = d; nearest = t; }
+}
+if (this.scripts.autoaim &amp;&amp; nearest) {
+    const yaw = Math.floor((Math.atan2(nearest.position.y - me().y, nearest.position.x - me().x) * 180 / Math.PI + 450) % 360);
+    game.network.sendInput({ mouseMoved: yaw });
+}
+
+// autobow: fire according to the equipped weapon
+if (this.scripts.autobow) {
+    if (game.ui.playerTick.weaponName === "Bow") {
+        game.network.sendInput({ space: 0 });
+        game.network.sendInput({ space: 1 });          // pulse — Bow fires on press
+    } else {
+        game.network.sendInput({ mouseDown: aimYaw }); // melee weapons fire while held
+    }
+}</code></pre>
+
+        <h3 id="autotimeout">Auto Timeout / AITO — <span class="pill warn">Auto Timeout</span></h3>
+        <p>
+          <em>"Auto buy Timeout for your player and Sockets. It can be used to perform AITO."</em> — AITO stands for
+          <strong>Auto Infinite Timeout</strong>: buying the in-game <code>Pause</code> item repeatedly (it costs gold
+          and pauses the wave clock) lets a base sit indefinitely without taking damage. The check is purely economic —
+          buy it whenever you're not already paused and can afford the flat 10,000-gold price:
+        </p>
+        <span class="code-label">script.js — onEntityUpdate: autotimeout</span>
+        <pre><code class="language-javascript">if (this.scripts.autotimeout &amp;&amp; !me.isPaused &amp;&amp; me.gold >= 10000) {
+    game.network.sendRpc({ name: "BuyItem", itemName: "Pause", tier: 1 });
+}</code></pre>
+        <p>
+          The Sessions-tab equivalent (<em>"It can be alternated between multiple Sessions to perform AITO"</em>) is
+          exactly the same check, running inside the headless <code>Bot</code> tick loop — see
+          <a href="sessions.html#tick-loop">Session Saver → the bot tick loop</a>.
+        </p>
+
+        <h2 id="ahrc">AHRC — Auto Harvester Resource Collector</h2>
+        <p>
+          <em>"Auto collect from Harvesters."</em> AHRC pairs neatly with the per-tier cadence table shown earlier: every
+          tick it advances each tier's counter, and on schedule either deposits a fresh batch of gold into matching
+          harvesters or collects their finished output — entirely state-machine driven, no positional checks needed
+          because <code>AddDepositToHarvester</code>/<code>CollectHarvester</code> work at any range:
+        </p>
+        <span class="code-label">script.js — depositAhrc / collectAhrc + driver</span>
+        <pre><code class="language-javascript">depositAhrc(tickInfo) {
+    this.harvesters.forEach((h) => {
+        if (h.tier !== tickInfo.tier) return;
+        game.network.sendRpc({ name: "AddDepositToHarvester", uid: h.uid, deposit: tickInfo.deposit });
+    });
+}
+collectAhrc(tickInfo) {
+    this.harvesters.forEach((h) => {
+        if (h.tier !== tickInfo.tier) return;
+        game.network.sendRpc({ name: "CollectHarvester", uid: h.uid });
+    });
+}
+
+// driven from onEntityUpdate, once per harvester tier:
+if (this.scripts.ahrc) {
+    this.harvesterTicks.forEach((t) => {
+        t.tick++;
+        if (t.tick >= t.resetTick) { t.tick = 0; this.depositAhrc(t); }
+        if (t.tick === 1) this.collectAhrc(t);
+    });
+}</code></pre>
+
+        <h2 id="base">Base automations</h2>
+        <p>
+          These six toggles automate the slowest part of the game loop — building, upgrading, repairing, and tearing
+          down a base — and they all key off positions stored <em>relative to the Gold Stash</em>
+          (<code>(building.x - stash.x) / 24</code>), so a saved base can be replayed at any new stash location. Saving
+          happens via <code>!record</code> (see <a href="commands.html#record">Chat Commands</a>); these toggles consume
+          what it produces.
+        </p>
+
+        <table>
+          <tr><th>Toggle</th><th>What it does</th><th>Range gate</th></tr>
+          <tr><td><span class="pill accent">Auto Build</span></td><td>Places any building from the saved base that's currently missing, by replaying <code>MakeBuilding</code> from the <code>inactiveRebuilder</code> map.</td><td>≤ 576px from the target spot</td></tr>
+          <tr><td><span class="pill accent">Auto Upgrade</span></td><td>Re-issues <code>UpgradeBuilding</code> for anything below its <em>saved</em> tier, from <code>inactiveReupgrader</code>.</td><td>≤ 768px</td></tr>
+          <tr><td><span class="pill accent">Upgrade All</span></td><td>Upgrades every building (except the Gold Stash) that isn't already tier 8.</td><td>≤ 768px</td></tr>
+          <tr><td><span class="pill accent">Sell All</span></td><td>Issues <code>DeleteBuilding</code> for everything except the Gold Stash.</td><td>≤ 1152px</td></tr>
+          <tr><td><span class="pill accent">UTH</span> <span class="pill">Upgrade Tower Health</span></td><td><em>"Auto upgrade buildings at a low HP"</em> — preemptively upgrades a building once its HP drops below 30%, so it gains a bigger health pool before it dies.</td><td>≤ 768px, HP ≤ 30%</td></tr>
+          <tr><td><span class="pill accent">Tower Heal</span></td><td><em>"Cast a Heal Spell on buildings at a low HP. This is NOT the glitchy Tower Heal from 2018/2019"</em> — casts <code>HealTowersSpell</code> on damaged towers (≤ 30% HP) within range. A direct callout to the patched <em>Tower Heal</em> exploit covered in <code>zombscontext/01-game.md</code>.</td><td>≤ 1000px, HP ≤ 30%</td></tr>
+        </table>
+
+        <span class="code-label">script.js — onEntityUpdate: Tower Heal &amp; UTH (excerpt)</span>
+        <pre><code class="language-javascript">if (this.scripts.towerheal &amp;&amp; healTowerSet.has(building.type)) {
+    const hpPct = entity.targetTick.health / entity.targetTick.maxHealth * 100;
+    if (hpPct &lt;= 30 &amp;&amp; distanceTo(building) &lt;= 1000) {
+        game.network.sendRpc({ name: "CastSpell", spell: "HealTowersSpell", x: building.x, y: building.y, tier: 1 });
+    }
+}
+if (this.scripts.uth) {
+    const hpPct = entity.targetTick.health / entity.targetTick.maxHealth * 100;
+    if (hpPct &lt;= 30 &amp;&amp; building.tier &lt; this.gs.tier &amp;&amp; distanceTo(building) &lt;= 768) {
+        game.network.sendRpc({ name: "UpgradeBuilding", uid: building.uid });
+    }
+}</code></pre>
+
+        <h3>Auto Refiller</h3>
+        <p>
+          <em>"Auto fill the server with Sockets until it's full at 40 players. During the Night, 1-5 Sockets are sent on
+          player count change."</em> A neat trick: rather than running a separate scheduler, it just spawns a fresh
+          <code>Alt</code> straight from the per-tick handler whenever it's nighttime, the player-count tracker ticks
+          over, and the server isn't already full — turning population management into a side effect of the normal
+          game loop:
+        </p>
+        <span class="code-label">script.js — onEntityUpdate: autorefiller</span>
+        <pre><code class="language-javascript">if (this.scripts.autorefiller &amp;&amp; !data.isDay &amp;&amp; data.tick === 0 &amp;&amp; this.players &lt; 40) {
+    new Alt();
+}</code></pre>
+
+        <h2 id="multibox-tab">Multibox tab</h2>
+        <p>
+          These four toggles are how you actually <em>drive</em> a crowd of in-browser <code>Alt</code>s as one unit —
+          full mechanics on the <a href="multibox.html">Multibox page</a>:
+        </p>
+        <ul>
+          <li><strong>Mouse Move</strong> — <em>"Auto move your Sockets to your mouse cursor"</em>; relays the cursor's screen-relative position to every socket as an 8-direction movement vector each tick.</li>
+          <li><strong>Position Lock</strong> — <em>"Stick your Sockets to a set point with your mouse cursor"</em>; sockets path toward (and hold) a fixed world coordinate rather than following the live cursor.</li>
+          <li><strong>WASD</strong> — <em>"Copy your player's WASD movement on your Sockets. Mouse Move should be turned off to use this"</em>; mirrors your raw key state onto every socket — explicitly mutually exclusive with Mouse Move.</li>
+          <li><strong>Auto Follow</strong> — <em>"Auto follow an enemy player by copying their WASD movement"</em>; computes a yaw toward the tracked enemy and drives <code>mover()</code> with it (see below).</li>
+        </ul>
+
+        <span class="code-label">script.js — mover(): the shared auto-follow movement helper (condensed)</span>
+        <pre><code class="language-javascript">mover(e, uid) {
+    // e: the tracked target's position; uid: which socket (or "me") to drive
+    const yaw = Math.floor((Math.atan2(e.y - pos.y, e.x - pos.x) * 180 / Math.PI + 450) % 360);
+    const rounded = Math.round(yaw / 45) * 45 % 360;
+    const packet = {
+        up:    [0, 45, 315].includes(rounded) ? 1 : 0,
+        down:  [135, 180, 225].includes(rounded) ? 1 : 0,
+        right: [45, 90, 135].includes(rounded) ? 1 : 0,
+        left:  [225, 270, 315].includes(rounded) ? 1 : 0,
+    };
+    // … sent either as a real input (for the player) or relayed through the
+    //    socket's own connection (for an Alt) …
+}</code></pre>
+
+        <h2 id="pets">Pets</h2>
+        <p>
+          Banshee always equips <strong>PetCARL</strong> (the combat pet) for both the player and every socket/session —
+          consistent with the recommendation in <code>zombscontext/01-game.md</code> that a stationary farming/defense
+          bot wants C.A.R.L., not Woody, since C.A.R.L. stays put and only fights after you do. The pet automations
+          layer on top of that:
+        </p>
+        <ul>
+          <li><strong>Pet Heal</strong> — buys/equips <code>PetHealthPotion</code> once the pet's HP drops below 70%.</li>
+          <li><strong>Revive Pets</strong> — buys/equips <code>PetRevive</code> whenever the pet has been "activated" (i.e. has actually spawned once).</li>
+          <li><strong>Evolve Pets</strong> — token-gated tier progression. The pet's "level" is derived from its raw experience (<code>experience / 100 + 1</code>), and each tier requires both a level threshold and enough boss tokens:</li>
+        </ul>
+
+        <span class="code-label">script.js — autoevolvepets thresholds</span>
+        <pre><code class="language-javascript">const petLevel = pet.experience / 100 + 1;
+if      (petLevel >= 9  &amp;&amp; pet.tier &lt; 2 &amp;&amp; me.token >= 100) buyTier(2);
+else if (petLevel >= 17 &amp;&amp; pet.tier &lt; 3 &amp;&amp; me.token >= 100) buyTier(3);
+else if (petLevel >= 25 &amp;&amp; pet.tier &lt; 4 &amp;&amp; me.token >= 100) buyTier(4);
+else if (petLevel >= 33 &amp;&amp; pet.tier &lt; 5 &amp;&amp; me.token >= 100) buyTier(5);
+else if (petLevel >= 49 &amp;&amp; pet.tier &lt; 6 &amp;&amp; me.token >= 200) buyTier(6);
+else if (petLevel >= 65 &amp;&amp; pet.tier &lt; 7 &amp;&amp; me.token >= 200) buyTier(7);
+else if (petLevel >= 97 &amp;&amp; pet.tier &lt; 8 &amp;&amp; me.token >= 300) buyTier(8);</code></pre>
+
+        <div class="note">
+          <p>
+            This exact ladder reappears, byte for byte, inside the headless <code>Bot.onRpcUpdateHandler</code>'s
+            <code>DayCycle</code> case in <code>zombsSessions.js</code> — further evidence that Sessions are meant to be
+            a <em>headless mirror</em> of the in-browser automations, not a different feature set.
+          </p>
+        </div>
+
+        <footer class="page-footer">
+          Next: <a href="multibox.html">Multibox (Sockets / Alts)</a> — the in-browser bot system this script drives,
+          or <a href="commands.html">Chat Commands</a> for the full <code>!</code>-prefixed interpreter.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>

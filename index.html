@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — Introduction</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="index">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>Banshee</h1>
+        <span class="subtitle">An unofficial, code-level tour of the Banshee zombs.io client — what it is, how its pieces fit together, and the actual source behind every feature.</span>
+
+        <div class="toc-quick">
+          <a href="architecture.html">System architecture →</a>
+          <a href="userscript.html">The in-game script →</a>
+          <a href="multibox.html">Multibox / Alts →</a>
+          <a href="sessions.html">Session Saver →</a>
+          <a href="commands.html">Chat commands →</a>
+        </div>
+
+        <p>
+          <strong>Banshee</strong> is a heavily modified <a href="https://zombs.io" target="_blank" rel="noopener">zombs.io</a>
+          client — a self-hosted "localhost" build of the game with a huge userscript-style overlay bolted on top, plus two
+          companion Node.js servers that let it run bots that stay logged in around the clock. It began as a personal script
+          by <strong>Lolol</strong> (<code>lolol__</code>) in May 2024 and was substantially expanded by
+          <strong>Sirr0m</strong> (<code>5irr0m</code>) in May 2026, growing the core script to roughly
+          <strong>4,876 lines</strong> with over a thousand custom textures spread across the map's four biomes
+          (Winter, Savannah, Ocean, and Summer).
+        </p>
+
+        <p>
+          This site is a <em>code tour</em>, not a user manual — every page pairs a feature with the real source that
+          implements it, drawn directly from Banshee's own files. If you haven't read it yet, the
+          <a href="architecture.html">architecture page</a> is the best starting point: it explains how the four
+          pieces below talk to each other before diving into any one of them.
+        </p>
+
+        <h2>The four pieces of Banshee</h2>
+
+        <div class="grid">
+          <div class="card">
+            <h4>The modified client</h4>
+            <p>
+              <code>client.html</code> + <code>script.js</code> — a self-hosted copy of the zombs.io game client with a
+              ~4,900-line overlay script (<code>window.ban</code>) that adds a settings menu, automation toggles, a
+              chat-command interpreter, and the in-browser multibox system.
+            </p>
+          </div>
+          <div class="card">
+            <h4>Localhost server</h4>
+            <p>
+              <code>zombsLocalhost.js</code> — a small Express app on port 80 that serves the modded client, proxies the
+              live zombs.io leaderboard, and hands out the texture manifest and the WASM anti-bot module.
+            </p>
+          </div>
+          <div class="card">
+            <h4>Session Saver</h4>
+            <p>
+              <code>zombsSessions.js</code> — a ~2,500-line WebSocket server (port 8090) that runs fully headless,
+              persistent bots ("Sessions") which keep a base alive and farming even when no browser is open, and relays
+              control commands from the client.
+            </p>
+          </div>
+          <div class="card">
+            <h4>Socket Server</h4>
+            <p>
+              <code>zombsSockets.js</code> — a small WebSocket server (port 8100) that hosts a pool of WASM modules used
+              to solve the game's anti-bot "blend field" challenge on behalf of in-browser multibox alts.
+            </p>
+          </div>
+        </div>
+
+        <h2>How the pieces relate, at a glance</h2>
+        <p>Banshee actually gives you <em>two</em> separate ways to run extra characters, and the vocabulary matters:</p>
+        <ul>
+          <li>
+            <strong>Sockets / Alts</strong> — extra characters spawned <em>inside your browser tab</em> via the
+            <code>Alt</code> class (<span class="kbd">L</span> or <code>!alts</code>). They share your screen, are
+            controlled live, and rely on the <strong>Socket Server</strong> to solve the anti-bot challenge for each one.
+          </li>
+          <li>
+            <strong>Sessions</strong> — fully headless bots hosted by the <strong>Session Saver</strong> on a remote
+            machine. They keep running whether or not your browser is open, and the client merely <em>attaches</em> to
+            one and relays chat-prefixed commands (<code>!ab</code> / <code>!!ab</code>, …) to it over its own
+            WebSocket connection.
+          </li>
+        </ul>
+
+        <p>See <a href="multibox.html">Multibox (Sockets / Alts)</a> and <a href="sessions.html">Session Saver</a> for the
+        full breakdown of each, including the actual relay/command code.</p>
+
+        <h2>Reading this documentation</h2>
+        <p>Each page below focuses on one part of the system and shows the code that drives it:</p>
+        <ul>
+          <li><a href="architecture.html">How Banshee Is Built</a> — the three Node processes, the WebSocket protocol, the binary codec, and the WASM anti-bot solver.</li>
+          <li><a href="userscript.html">The In-Game Script</a> — <code>script.js</code>'s settings menu, toggle system, render tab, and core automations (auto-heal, auto-bow, auto-aim, wall bounce, player trick, AHRC harvesting, base building/upgrading, …).</li>
+          <li><a href="multibox.html">Multibox (Sockets / Alts)</a> — the in-browser <code>Alt</code> class: connecting, entering the world, and its own copy of the bot tick loop.</li>
+          <li><a href="commands.html">Chat Commands</a> — the <code>!</code>/<code>!!</code> command interpreter, with real implementations of standout commands like <code>!record</code>, <code>!arb</code>, and the wall/harvester-spam placers.</li>
+          <li><a href="keybinds.html">Keybinds &amp; Toggles</a> — the full <code>onKeyDown</code> switch that drives socket control, building actions, and menu toggles.</li>
+          <li><a href="localhost-server.html">Localhost Server</a> — the small Express app that serves everything.</li>
+          <li><a href="sessions.html">Session Saver</a> — the headless bot host: the <code>Bot</code> class, its tick loop, auto-reconnect/break-in/refill logic, and the state-sync protocol that lets the browser "attach" to a running session.</li>
+          <li><a href="sockets-server.html">Socket Server</a> — the small WASM-module pool that solves the anti-bot challenge for browser-side alts.</li>
+          <li><a href="reference-features.html">Feature Reference</a> — every homepage menu control and Settings-menu toggle from the manual ([13] + [92]), sorted by panel/tab, each with its code.</li>
+          <li><a href="reference-commands.html">Command Reference</a> — every <code>!</code>/<code>!!</code> chat command from the manual ([68] + [112]), sorted by purpose, each with its code and how it works.</li>
+        </ul>
+
+        <div class="note">
+          <p>
+            <strong>Provenance:</strong> everything quoted on this site is taken verbatim from Banshee's own source
+            (<code>banshee/client.html</code>, <code>banshee/public/script.js</code>, <code>banshee/zombsLocalhost.js</code>,
+            <code>banshee/zombsSessions.js</code>, <code>banshee/zombsSockets.js</code>) and cross-referenced against
+            <code>BansheeFunctions.txt</code>, the script's own internal feature manual. Where the underlying zombs.io
+            mechanics matter (waves, buildings, RPC names, the binary protocol), this site leans on the
+            <code>zombscontext</code> reference pack written for automation work against the base game.
+          </p>
+        </div>
+
+        <footer class="page-footer">
+          Unofficial documentation of a third-party zombs.io client. Not affiliated with zombs.io or its developers.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>

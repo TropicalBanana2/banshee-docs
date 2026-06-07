@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — Chat Commands</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="commands">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>Chat Commands</h1>
+        <span class="subtitle"><code>onSendRpc</code> — Banshee hijacks the chat box itself, turning every <code>!</code>-prefixed message into a script command instead of a network packet.</span>
+
+        <p>
+          zombs.io's network layer exposes a single outbound hook: <code>game.network.sendRpc</code>, called every time
+          the client wants to ask the server to do something — including <code>SendChatMessage</code>. Banshee saves a
+          reference to the original (<code>sendRpc2</code>) and replaces it with its own interceptor. That's the entire
+          mechanism behind the command system — no new UI, no new event listeners, just a chat box that secretly
+          doubles as a command line:
+        </p>
+
+        <span class="code-label">script.js — replacing the RPC hook</span>
+        <pre><code class="language-javascript">game.network.sendRpc2 = game.network.sendRpc;
+game.network.sendRpc = (e) => {
+    this.onSendRpc(e);
+}</code></pre>
+
+        <h2 id="interpreter">The interpreter — <code>!</code> vs <code>!!</code></h2>
+        <p>
+          <code>onSendRpc</code> only does anything special for <code>SendChatMessage</code> RPCs whose
+          <code>message</code> starts with <code>!</code>. It lower-cases the message, splits on spaces, and switches
+          on the first token. Everything else — and any chat message that <em>doesn't</em> start with <code>!</code> —
+          falls through to <code>game.network.sendRpc2(e)</code>, the original handler, so normal chat keeps working
+          untouched:
+        </p>
+
+        <span class="code-label">script.js — onSendRpc dispatch</span>
+        <pre><code class="language-javascript">onSendRpc(e) {
+    if (!game.world.inWorld) return;
+    if (e.name === "SendChatMessage") {
+        if (e.message.startsWith("!")) {
+            const msg = e.message.toLowerCase();
+            const args = msg.split(" ");
+            const alt = sockets[args[1]];
+            switch (msg.split(" ")[0].replaceAll(" ", "")) {
+                // … 100+ cases, see below
+            }
+            return;
+        } else {
+            game.network.sendRpc2(e);
+        }
+    }
+    // … MakeBuilding interception happens after this block, see "Placement spam" below
+}</code></pre>
+        <p>
+          Two conventions run through almost every command in the switch:
+        </p>
+        <ul>
+          <li>
+            <strong><code>!</code> enables, <code>!!</code> disables.</strong> The convention is so consistent that the
+            documentation's own manual (<code>BansheeFunctions.txt</code>) writes most entries as a single line —
+            <code>!ab / !!ab — AUTO BUILD</code> — rather than describing the pair separately.
+          </li>
+          <li>
+            <strong><code>args[1]</code> doubles as a Socket lookup.</strong> <code>const alt = sockets[args[1]];</code>
+            runs before the switch even starts, so any command that takes a numeric argument can transparently target a
+            specific in-browser <a href="multibox.html">Alt</a> by its <code>id</code> instead of your main player —
+            <code>!pahrc 3</code> turns AHRC on for socket #3 specifically, for example.
+          </li>
+        </ul>
+
+        <h2 id="relay">The Session relay — <code>e</code>/<code>d</code> prefixes</h2>
+        <p>
+          A whole family of commands — <code>!ab</code>, <code>!au</code>, <code>!atb</code>, <code>!aa</code>,
+          <code>!apr</code>, <code>!ape</code>, <code>!aph</code>, <code>!aaz</code>, <code>!aad</code>, and more — don't
+          run any logic in the browser at all. They only matter when you're <strong>attached to a Session</strong>
+          (<code>user.connectedToId</code> is set — see the <a href="architecture.html#session-attach">session-attach
+          flow</a>), and all they do is forward a short text command over the relay socket:
+        </p>
+
+        <span class="code-label">script.js — Session command relay (a representative slice)</span>
+        <pre><code class="language-javascript">case "!ab":
+    if (user.connectedToId) {
+        user.sendMessage("eab");
+    }
+    break;
+case "!!ab":
+    if (user.connectedToId) {
+        user.sendMessage("dab");
+    }
+    break;
+case "!au":
+    if (user.connectedToId) {
+        user.sendMessage("eau");
+    }
+    break;
+case "!!au":
+    if (user.connectedToId) {
+        user.sendMessage("dau");
+    }
+    break;
+// … !atb/!aa/!apr/!ape/!aph/!aaz/!aad follow the exact same e‑/d‑prefix pattern</code></pre>
+        <p>
+          The prefix is the whole protocol: <code>e</code> means "enable", <code>d</code> means "disable", followed by
+          the same short command code used in the chat trigger. <code>zombsSessions.js</code> has a mirror-image switch
+          on the other end that turns <code>"eab"</code> back into <code>bot.scripts.autobuild = true</code> on the
+          headless <code>Bot</code> instance — documented with the server-side code on the
+          <a href="sessions.html#commands">Session Saver commands section</a>. According to Banshee's own manual, this
+          family covers:
+        </p>
+        <table>
+          <thead><tr><th>Command</th><th>Relay codes</th><th>Per <code>BansheeFunctions.txt</code></th></tr></thead>
+          <tbody>
+            <tr><td><code>!ab</code> / <code>!!ab</code></td><td><code>eab</code> / <code>dab</code></td><td>"Auto rebuild your current base"</td></tr>
+            <tr><td><code>!au</code> / <code>!!au</code></td><td><code>eau</code> / <code>dau</code></td><td>"Auto upgrade your current base to its current tiers"</td></tr>
+            <tr><td><code>!atb</code> / <code>!!atb</code></td><td><code>eatb</code> / <code>datb</code></td><td>"Auto attack with the bow"</td></tr>
+            <tr><td><code>!aa</code> / <code>!!aa</code></td><td><code>eaa</code> / <code>daa</code></td><td>"Aimbot for players"</td></tr>
+            <tr><td><code>!apr</code> / <code>!!apr</code></td><td><code>eapr</code> / <code>dapr</code></td><td>"Auto revive your pet"</td></tr>
+            <tr><td><code>!ape</code> / <code>!!ape</code></td><td><code>eape</code> / <code>dape</code></td><td>"Auto evolve your pet"</td></tr>
+            <tr><td><code>!aph</code> / <code>!!aph</code></td><td><code>eaph</code> / <code>daph</code></td><td>"Auto heal your pet below 70% HP"</td></tr>
+            <tr><td><code>!aaz</code> / <code>!!aaz</code></td><td><code>eaaz</code> / <code>daaz</code></td><td>"Aimbot for zombies"</td></tr>
+            <tr><td><code>!aad</code> / <code>!!aad</code></td><td><code>eaad</code> / <code>daad</code></td><td>"Aimbot for demons"</td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="record">Base recording &amp; auto-build — <code>!record</code> / <code>!arb</code> / <code>!aru</code></h2>
+        <p>
+          This trio is Banshee's base-replication system, and it's a good example of a command that does real,
+          non-trivial work entirely client-side using <code>localStorage</code> as a tiny database. <code>!record
+          [name]</code> walks every building you currently own, converts each one's world coordinates into
+          grid-relative offsets from your gold stash (<code>(x - this.gs.x) / 24</code> — 24 being half a building
+          tile), and serializes the whole layout — position, type, facing <code>yaw</code>, and <code>tier</code> — into
+          a hand-built JSON string keyed by the name you gave it:
+        </p>
+        <span class="code-label">script.js — !record (serializing the base layout into localStorage)</span>
+        <pre><code class="language-javascript">case "!record":
+    if (args[1] &amp;&amp; Object.keys(game.ui.buildings).length > 1) {
+        localStorage[`ban.${args[1]}`] = "";
+        const rebuilder = new Map();
+        for (let i in game.ui.buildings) {
+            rebuilder.set(
+                (game.ui.buildings[i].x - this.gs.x) / 24 + (game.ui.buildings[i].y - this.gs.y) / 24 * 1000,
+                [(game.ui.buildings[i].x - this.gs.x) / 24, (game.ui.buildings[i].y - this.gs.y) / 24,
+                 game.ui.buildings[i].type,
+                 (game.world.entities.get(game.ui.buildings[i].uid) ? game.world.entities.get(game.ui.buildings[i].uid).targetTick.yaw : 0),
+                 game.ui.buildings[i].tier]
+            );
+        }
+        // … then walks `rebuilder` building a literal JSON string, entry by entry
+    }
+    break;</code></pre>
+        <p>
+          The composite map key (<code>x + y * 1000</code>) is a cheap trick to get buildings sorted in row-major order
+          without writing a comparator — it folds a 2D grid coordinate into one sortable number, the same pattern used
+          throughout the base-builder automations on <a href="userscript.html#base">the userscript page</a>.
+        </p>
+        <p>
+          <code>!arb [name]</code> ("auto rebuild") loads that JSON back, rebuilds the same <code>rebuilder</code>/
+          <code>reupgrader</code> maps, and then diffs them against your <em>current</em> buildings — anything in the
+          saved layout that doesn't already exist at the matching offset goes into <code>inactiveRebuilder</code> for
+          the auto-build loop to place. <code>!aru [name]</code> ("auto re-upgrade") does the narrower job of just
+          comparing tiers and queuing upgrades, without trying to place new buildings:
+        </p>
+        <span class="code-label">script.js — !arb (diffing the saved layout against reality)</span>
+        <pre><code class="language-javascript">case "!arb":
+    if (args[1] &amp;&amp; localStorage[`ban.${args[1]}`]) {
+        this.targetBase = JSON.parse(localStorage[`ban.${args[1]}`]);
+        this.inactiveRebuilder = new Map();
+        this.inactiveReupgrader = new Map();
+        this.rebuilder = new Map();
+        this.reupgrader = new Map();
+        for (let i in this.targetBase) {
+            this.rebuilder.set(this.targetBase[i][0] + this.targetBase[i][1] * 1000, [this.targetBase[i][0], this.targetBase[i][1], this.targetBase[i][2], this.targetBase[i][3]]);
+            this.reupgrader.set(this.targetBase[i][0] + this.targetBase[i][1] * 1000, [this.targetBase[i][0], this.targetBase[i][1], this.targetBase[i][4]]);
+            if (!Object.values(game.ui.buildings).find((x) => x.x === this.targetBase[i][0] * 24 + this.gs.x &amp;&amp; x.y === this.targetBase[i][1] * 24 + this.gs.y)) {
+                if (this.targetBase[i][2] !== "GoldStash") {
+                    this.inactiveRebuilder.set(this.targetBase[i][0] + this.targetBase[i][1] * 1000, this.targetBase[i]);
+                }
+            }
+        }
+        this.scripts.autobuild = true;
+    }
+    break;
+case "!!arb":
+    this.scripts.autobuild = false;
+    break;</code></pre>
+        <p>
+          <code>!delete [name]</code> rounds out the trio by removing a saved layout from <code>localStorage</code>.
+          Per Banshee's own manual: <em>"!record [BASE] — Store your current base, by giving it a name in Local
+          Storage"</em>, <em>"!arb [BASE] / !!arb — Auto build your stored base, using its name in Local Storage"</em>,
+          and <em>"!aru [BASE] / !!aru — Auto upgrade your stored base, to its stored tiers, using its name in Local
+          Storage"</em>.
+        </p>
+
+        <h2 id="placement-spam">Placement interception — wall &amp; harvester spam</h2>
+        <p>
+          The <strong>Walls 3x3/5x5/7x7/9x9</strong> and <strong>Harvs 4x4/8x8</strong> toggles work completely
+          differently from the chat-triggered automations — they hook the <code>MakeBuilding</code> RPC itself, so the
+          single building placement you click becomes a whole pattern of placements around your cursor. The check runs
+          right after the chat-command switch returns, on <em>every</em> outbound RPC named <code>MakeBuilding</code>:
+        </p>
+        <span class="code-label">script.js — wall-spam interception (snaps to a 48px grid, radius from the active toggle)</span>
+        <pre><code class="language-javascript">if (e.name === "MakeBuilding") {
+    if (game.ui.components.PlacementOverlay.buildingId === "Wall" &amp;&amp; e.type === "Wall"
+        &amp;&amp; (this.scripts.walls3x3 || this.scripts.walls5x5 || this.scripts.walls7x7 || this.scripts.walls9x9)
+        &amp;&amp; game.inputManager.mouseDown) {
+        const worldPos = game.renderer.screenToWorld(game.ui.mousePosition.x, game.ui.mousePosition.y);
+        const gridPos = { x: ((worldPos.x / 48 | 0) + 0.5) * 48, y: ((worldPos.y / 48 | 0) + 0.5) * 48 };
+        const z = this.scripts.walls3x3 ? 1 : this.scripts.walls5x5 ? 2 : this.scripts.walls7x7 ? 3 : this.scripts.walls9x9 ? 4 : 0;
+        if (z &gt; 0) {
+            for (let x = -z; x &lt; z + 1; x++) {
+                for (let y = -z; y &lt; z + 1; y++) {
+                    game.network.sendPacket(9, { name: e.name, type: e.type, x: gridPos.x + x * 48, y: gridPos.y + y * 48, yaw: e.yaw });
+                }
+            }
+        }
+    } else if (game.ui.components.PlacementOverlay.buildingId === "Harvester" &amp;&amp; e.type === "Harvester" &amp;&amp; game.inputManager.mouseDown) {
+        const worldPos = game.renderer.screenToWorld(game.ui.mousePosition.x, game.ui.mousePosition.y);
+        const gridPos = { x: Math.round(worldPos.x / 48) * 48, y: Math.round(worldPos.y / 48) * 48 };
+        if (this.scripts.harvs4x4) {
+            game.network.sendPacket(9, { name: e.name, type: e.type, x: gridPos.x + 96, y: gridPos.y, yaw: e.yaw });
+            game.network.sendPacket(9, { name: e.name, type: e.type, x: gridPos.x, y: gridPos.y + 96, yaw: e.yaw });
+            game.network.sendPacket(9, { name: e.name, type: e.type, x: gridPos.x - 96, y: gridPos.y, yaw: e.yaw });
+            game.network.sendPacket(9, { name: e.name, type: e.type, x: gridPos.x, y: gridPos.y - 96, yaw: e.yaw });
+        } else if (this.scripts.harvs8x8) {
+            // … 8 more sendPacket calls, ringing the cursor at 48px/144px offsets in each direction
+        }
+    }
+}</code></pre>
+        <p>
+          The intent, per the manual, is unambiguously offensive-PvP: <em>"[Walls 3x3] — Spam walls in a 3 by 3 grid
+          radius to <strong>trap enemy players</strong>"</em> and <em>"[Harvs 8x8] — Place 8 Harvesters around your
+          mouse. <strong>Can trap multiple players</strong>."</em> The size toggles are mutually exclusive within their
+          own family (only one wall radius or one harvester pattern can be active), enforced the same way as every
+          other toggle group via <code>setScriptToggle</code> — see <a href="userscript.html#toggles">the toggle
+          system</a>. The numeric shorthand commands <code>!1x1</code>…<code>!9x9</code> are just direct flag flips
+          for the same toggles — <code>!1x1</code>/<code>!2x2</code> turn everything off, the rest turn one pattern on
+          and the others off:
+        </p>
+        <span class="code-label">script.js — numeric shortcuts (!3x3 example — note the explicit reset of siblings)</span>
+        <pre><code class="language-javascript">case "!1x1":
+    this.scripts.walls3x3 = false;
+    this.scripts.walls5x5 = false;
+    this.scripts.walls7x7 = false;
+    this.scripts.walls9x9 = false;
+    break;
+case "!3x3":
+    this.scripts.walls3x3 = true;
+    this.scripts.walls5x5 = false;
+    this.scripts.walls7x7 = false;
+    this.scripts.walls9x9 = false;
+    break;</code></pre>
+
+        <h2 id="recon">Recon — <code>!ft</code>, <code>!fs</code>, <code>!stashes</code>, <code>!players</code></h2>
+        <p>
+          Banshee maintains a passive map of every entity it has ever seen in <code>allEntities</code> (populated from
+          the entity-update stream — see <code>onEntitiesUpdateHandler</code> on the
+          <a href="sessions.html#tick-loop">Session Saver tick-loop page</a> for the server-side twin of this map).
+          <code>!ft</code> ("find top players") and <code>!fs</code> ("find top stashes") are read-only commands that
+          mine that cache and echo results straight into your own chat window via
+          <code>game.ui.components.Chat.onMessageReceived</code> — no network packet leaves the client at all:
+        </p>
+        <span class="code-label">script.js — !fs (echoes every known T-tier gold stash into chat)</span>
+        <pre><code class="language-javascript">case "!fs":
+    allEntities.forEach((e) => {
+        if (e.tier) {
+            const tier = e.tier === 1 ? "T1" : e.tier === 2 ? "T2" : e.tier === 3 ? "T3" : e.tier === 4 ? "T4"
+                       : e.tier === 5 ? "T5" : e.tier === 6 ? "T6" : e.tier === 7 ? "T7" : e.tier === 8 ? "T8" : "";
+            game.ui.components.Chat.onMessageReceived({
+                displayName: e.name,
+                message: `X ${this.counter(e.position.x)}, Y ${this.counter(e.position.y)}, PID ${e.partyId} (${game.ui.parties[e.partyId] ? game.ui.parties[e.partyId].memberCount : 1}) ${tier}`,
+                uid: e.uid
+            });
+        }
+    });
+    break;</code></pre>
+        <p>
+          <code>!ft</code> runs the same scan but for entities <em>without</em> a <code>tier</code> (i.e. players, not
+          stashes) and additionally cross-references the live leaderboard
+          (<code>game.ui.components.Leaderboard.leaderboardData</code>) to append each player's numeric rank — and
+          tags them with their party's gold-stash tier when one is known, so a single glance tells you both "who" and
+          "how strong is their base". <code>!stashes</code> and <code>!players</code> are the live equivalents, calling
+          straight into the <code>scanner</code> object (<code>class ScannerAPI</code>, documented on the
+          <a href="architecture.html">architecture page</a>) to pull fresh positional data for the current server
+          rather than relying on the passive cache.
+        </p>
+
+        <h2 id="multibox-commands">Multibox commands</h2>
+        <p>
+          A handful of commands manage the <a href="multibox.html">Alt</a> fleet directly from chat rather than the key
+          binds:
+        </p>
+        <span class="code-label">script.js — !send (bulk-spawns Alts, capped at 5)</span>
+        <pre><code class="language-javascript">case "!send":
+    const amt = args[1] &gt; 5 ? 5 : args[1];
+    for (let i = 0; i &lt; amt; i++) {
+        new Alt();
+    }
+    break;
+case "!servers":
+    for (let i in socketServers) {
+        const server = socketServers[i];
+        const id = i;
+        const alts = Object.keys(server.alts).length;
+        game.ui.components.PopupOverlay.showHint(`Socket server ID: ${id} | Sockets: ${alts}`);
+    }
+    break;</code></pre>
+        <ul>
+          <li><strong><code>!send [amount]</code></strong> — "Send a set amount of Sockets to the server, from 1 to 5" (manual). The hard ceiling of 5 is baked into the ternary, not just documentation — passing a larger number silently clamps.</li>
+          <li><strong><code>!servers</code></strong> — "Socket server stats": pops a hint per configured <a href="sockets-server.html">Socket Server</a> showing how many WASM-pool slots (<code>alts</code>) it currently has reserved.</li>
+          <li><strong><code>!an [name]</code> / <code>!!an</code></strong> — "Set the player name that your Sockets join with… without a set name sets a Blank name… <code>!!an</code> toggles it back to your default name" — rewrites <code>this.altName</code>, which flows straight into the <code>decodeOpcode5</code> message shown on the <a href="multibox.html#onmessage">multibox page</a> so the Socket Server can log/identify each alt by its display name.</li>
+          <li><strong><code>!pahrc [alt]</code> / <code>!!pahrc [alt]</code></strong> — "AHRC used by your player and your Sockets… <code>!pahrc [ALT]</code> enables it for your Socket": when <code>args[1]</code> resolves through the <code>sockets[args[1]]</code> lookup to a live Alt, the flag is set on <em>that Alt</em> (<code>alt.ahrc = true</code>) instead of the global <code>this.scripts.ahrc</code> — the per-alt AHRC switch referenced on the multibox page.</li>
+        </ul>
+
+        <footer class="page-footer">
+          See also: <a href="userscript.html#toggles">The toggle system</a> for how <code>!</code>/<code>!!</code> flags map onto persisted settings, <a href="multibox.html">Multibox (Sockets / Alts)</a> for what <code>!send</code>/<code>!pahrc</code> actually spawn and configure, and <a href="sessions.html#commands">Session Saver — commands</a> for the server side of the <code>e</code>/<code>d</code> relay.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>

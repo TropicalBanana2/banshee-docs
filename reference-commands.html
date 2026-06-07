@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Banshee Docs — Command Reference</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="reference-commands">
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main>
+      <div class="content">
+
+        <h1>Command Reference</h1>
+        <span class="subtitle">Every <code>!</code> / <code>!!</code> chat command in Banshee's manual, sorted, with the code behind it — the 68 Session Saver commands and the 112 regular commands.</span>
+
+        <p>
+          This page catalogs the two command sections of <code>BansheeFunctions.txt</code> — <strong>[68] Session
+          Saver Commands</strong> and <strong>[112] Regular Commands</strong> — and pairs each with its actual
+          implementation in <code>public/script.js</code> (and, for Session commands, the receiving switch in
+          <code>zombsSessions.js</code>). For the mechanics of <em>how</em> the chat box becomes a command line, see the
+          <a href="commands.html">Chat Commands</a> page; this is the exhaustive lookup. Keybind toggles ([28]) are
+          documented separately on <a href="keybinds.html">Keybinds &amp; Toggles</a>.
+        </p>
+
+        <div class="toc-quick">
+          <a href="#how">How dispatch works →</a>
+          <a href="#session">[68] Session commands →</a>
+          <a href="#session-actions">Session actions →</a>
+          <a href="#regular-toggles">Player/socket toggles →</a>
+          <a href="#fleet">Socket fleet control →</a>
+          <a href="#recon">Recon &amp; info →</a>
+        </div>
+
+        <h2 id="how">How dispatch works (in one screen)</h2>
+        <p>
+          Every command flows through the same interceptor: Banshee replaces <code>game.network.sendRpc</code> so that
+          any chat message starting with <code>!</code> is split on spaces and switched on its first token, with
+          <code>args[1]</code> doubling as a <a href="multibox.html">Socket</a> lookup. Commands fall into three
+          implementation shapes, and knowing which shape a command is tells you exactly what its code looks like:
+        </p>
+        <table>
+          <thead><tr><th>Shape</th><th>What the code does</th><th>Example</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Local flag flip</strong></td><td>Sets <code>this.scripts.X = true/false</code> (optionally reads an HP/tier arg first); the main tick loop acts on it</td><td><code>!mah</code>, <code>!muth</code>, <code>!as</code></td></tr>
+            <tr><td><strong>Session relay</strong></td><td>Only fires when attached to a Session (<code>user.connectedToId</code>); sends a short <code>e…</code>/<code>d…</code> code that <code>zombsSessions.js</code> turns into a flag flip on the headless <a href="sessions.html#commands">Bot</a></td><td><code>!ab</code>, <code>!uth</code>, <code>!wb</code></td></tr>
+            <tr><td><strong>Direct action</strong></td><td>Sends a game packet / spawns an Alt / echoes info to chat immediately, with no persistent flag</td><td><code>!send</code>, <code>!respawn</code>, <code>!ft</code></td></tr>
+          </tbody>
+        </table>
+        <span class="code-label">script.js — the dispatch skeleton (recap)</span>
+        <pre><code class="language-javascript">onSendRpc(e) {
+    if (!game.world.inWorld) return;
+    if (e.name === "SendChatMessage" &amp;&amp; e.message.startsWith("!")) {
+        const msg = e.message.toLowerCase();
+        const args = msg.split(" ");
+        const alt = sockets[args[1]];          // args[1] = optional Socket id
+        switch (msg.split(" ")[0].replaceAll(" ", "")) {
+            // … every command below is a case in this switch
+        }
+        return;
+    }
+    // non-! chat falls through to the real sendRpc
+}</code></pre>
+
+        <h2 id="session">[68] Session Saver Commands — the e/d relay</h2>
+        <p>
+          <em>"Sessions only. The Session Saver is what hosts your Sessions."</em> The large majority of Session
+          commands are pure <strong>relay</strong> commands: they check <code>user.connectedToId</code> and forward a
+          two-letter-prefixed code (<code>e</code> = enable, <code>d</code> = disable) to the server. They do nothing
+          if you aren't attached to a Session. Here's the canonical pair — every relay command is this exact shape with
+          a different code:
+        </p>
+        <span class="code-label">script.js — the relay pattern (Auto Build shown; all others identical in shape)</span>
+        <pre><code class="language-javascript">case "!ab":
+    if (user.connectedToId) { user.sendMessage("eab"); }
+    break;
+case "!!ab":
+    if (user.connectedToId) { user.sendMessage("dab"); }
+    break;</code></pre>
+        <p>
+          On the server, <code>zombsSessions.js</code> switches on that code and flips the matching flag on the
+          attached <code>Bot</code>'s <code>scripts</code> object (see <a href="sessions.html#commands">Session Saver —
+          command relay</a> for the receiving code). The full mapping:
+        </p>
+        <table>
+          <thead><tr><th>Command</th><th>Name (manual)</th><th>Wire codes</th><th>Server-side effect &amp; how it works</th></tr></thead>
+          <tbody>
+            <tr><td><code>!ab</code></td><td>Auto Build</td><td><code>eab</code>/<code>dab</code></td><td>Rebuilds the Session's current base — <code>eab</code> seeds a fresh <code>rebuilder</code> map from every owned building's stash-relative grid offset</td></tr>
+            <tr><td><code>!au</code></td><td>Auto Upgrade</td><td><code>eau</code>/<code>dau</code></td><td>Re-upgrades the base to its current tiers; seeds the <code>reupgrader</code> map the same way</td></tr>
+            <tr><td><code>!atb</code></td><td>Auto Bow</td><td><code>eatb</code>/<code>datb</code></td><td><code>bot.scripts.autobow = true/false</code> — auto-attacks with the bow</td></tr>
+            <tr><td><code>!aa</code></td><td>Auto Aim</td><td><code>eaa</code>/<code>daa</code></td><td><code>bot.scripts.autoaim</code> — aimbot toward players</td></tr>
+            <tr><td><code>!apr</code></td><td>Auto Revive Pet</td><td><code>eapr</code>/<code>dapr</code></td><td><code>bot.scripts.autopetrevive</code></td></tr>
+            <tr><td><code>!ape</code></td><td>Auto Evolve Pet</td><td><code>eape</code>/<code>dape</code></td><td><code>bot.scripts.autopetevolve</code></td></tr>
+            <tr><td><code>!aph</code></td><td>Auto Pet Heal</td><td><code>eaph</code>/<code>daph</code></td><td><code>bot.scripts.autopetheal</code> — heals the pet below 70% HP</td></tr>
+            <tr><td><code>!aaz</code></td><td>Auto Aim Zombies</td><td><code>eaaz</code>/<code>daaz</code></td><td><code>bot.scripts.autoaimzombies</code></td></tr>
+            <tr><td><code>!aad</code></td><td>Auto Aim Demons</td><td><code>eaad</code>/<code>daad</code></td><td><code>bot.scripts.autoaimdemons</code></td></tr>
+            <tr><td><code>!pt</code></td><td>Player Trick</td><td><code>ept</code>/<code>dpt</code></td><td>Sets <code>playertrick</code> + captures <code>playerTrickPsk</code> — pulls four players' worth of zombie spawns onto one Session for score</td></tr>
+            <tr><td><code>!rpt</code></td><td>Reverse Player Trick</td><td><code>erpt</code>/<code>drpt</code></td><td>The inverse — spreads one player's spawns to four (for zombies)</td></tr>
+            <tr><td><code>!brpt</code></td><td>Boss Reverse</td><td><code>ebrpt</code>/<code>dbrpt</code></td><td>Reverse trick for bosses — one boss for all four party members</td></tr>
+            <tr><td><code>!trpt</code></td><td>Token Reverse</td><td><code>etrpt</code>/<code>dtrpt</code></td><td>Player trick for bosses across multiple Sessions — up to 400 tokens/Session</td></tr>
+            <tr><td><code>!ahrc</code></td><td>AHRC</td><td><code>eahrc</code>/<code>dahrc</code></td><td><code>bot.scripts.ahrc</code> — runs the harvester deposit/collect schedule (see <a href="userscript.html#ahrc">AHRC</a>)</td></tr>
+            <tr><td><code>!ua</code></td><td>Upgrade All</td><td><code>eua</code>/<code>dua</code></td><td><code>bot.scripts.upgradeall</code></td></tr>
+            <tr><td><code>!sa</code></td><td>Sell All</td><td><code>esa</code>/<code>dsa</code></td><td><code>bot.scripts.sellall</code></td></tr>
+            <tr><td><code>!uth</code></td><td>Upgrade Tower Health</td><td><code>euth</code>/<code>duth</code></td><td><code>bot.scripts.uth</code> — upgrades buildings below 30% HP to tank damage</td></tr>
+            <tr><td><code>!th</code></td><td>Tower Heal</td><td><code>eth</code>/<code>dth</code></td><td><code>bot.scripts.towerheal</code> — casts heal spell on buildings below 30% HP</td></tr>
+            <tr><td><code>!at</code></td><td>Auto Timeout</td><td><code>eat</code>/<code>dat</code></td><td><code>bot.scripts.autotimeout</code>; alternate across Sessions for AITO</td></tr>
+            <tr><td><code>!pl</code></td><td>Position Lock</td><td><code>epl</code>/<code>dpl</code></td><td><code>bot.scripts.positionlock</code> — sticks to a set point</td></tr>
+            <tr><td><code>!pf</code></td><td>Auto Follow</td><td><code>epf</code>/<code>dpf</code></td><td><code>bot.scripts.follow</code> — base-defense follow near the stash</td></tr>
+            <tr><td><code>!aar</code></td><td>Anti Arrow Raid</td><td><code>eaar</code>/<code>daar</code></td><td><code>bot.scripts.antiarrow</code> — stops attacking so enemy Arrow Towers can't aggro</td></tr>
+            <tr><td><code>!rev</code></td><td>Revert</td><td><code>erev</code>/<code>drev</code></td><td><code>bot.scripts.revert</code> — sells UTH-upgraded towers back to original tier when safe</td></tr>
+            <tr><td><code>!rit</code></td><td>Return Items</td><td><code>erit</code>/<code>drit</code></td><td><code>bot.scripts.returnitems</code> — re-buys set items after dying</td></tr>
+            <tr><td><code>!aws</code></td><td>Auto Weapon Switch</td><td><code>eaws</code>/<code>daws</code></td><td><code>bot.scripts.autoweaponswitch</code> — distance-based Bow/Bomb/Spear (see <a href="sessions.html#tick-loop">tick loop</a>)</td></tr>
+            <tr><td><code>!atm</code></td><td>Auto Move</td><td><code>eatm</code>/<code>datm</code></td><td><code>bot.scripts.automove</code> — sticks to the second lock position</td></tr>
+            <tr><td><code>!al</code></td><td>Aim Lock</td><td><code>eal</code>/<code>dal</code></td><td><code>bot.scripts.aimlock</code> — forces a fixed aim direction</td></tr>
+            <tr><td><code>!wb</code></td><td>Wall Bounce</td><td><code>ewb</code>/<code>dwb</code></td><td><code>bot.scripts.wallbounce</code> — oscillates between two wall locks for score</td></tr>
+            <tr><td><code>!acz</code></td><td>Auto Clear Zombies</td><td><code>eacz</code>/<code>dacz</code></td><td><code>bot.scripts.clearzombies</code> — timed Spear/Bow tier-switching to mop up a wave</td></tr>
+            <tr><td><code>!asl</code></td><td>Auto Sell</td><td><code>easl</code>/<code>dasl</code></td><td><code>bot.scripts.autosell</code> — grants sell perms (party-wide when on, Sessions-only when off)</td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="session-actions">Session actions — fire-once commands (no <code>e</code>/<code>d</code>)</h2>
+        <p>
+          A second group of Session commands aren't toggles — they're one-shot <em>actions</em> that capture a position
+          or trigger a one-time behavior. Their relay code has no <code>e</code>/<code>d</code> prefix; the bare verb is
+          sent as-is:
+        </p>
+        <span class="code-label">script.js — fire-once Session actions</span>
+        <pre><code class="language-javascript">case "!lock":   if (user.connectedToId) { user.sendMessage("lock"); }   break;
+case "!2lock":  if (user.connectedToId) { user.sendMessage("2lock"); }  break;
+case "!alock":  if (user.connectedToId) { user.sendMessage("alock"); }  break;
+case "!wlock1": if (user.connectedToId) { user.sendMessage("wlock1"); } break;
+case "!wlock2": if (user.connectedToId) { user.sendMessage("wlock2"); } break;
+case "!hor":    if (user.connectedToId) { user.sendMessage("hor"); }    break;
+case "!ver":    if (user.connectedToId) { user.sendMessage("ver"); }    break;
+case "!uptime": if (user.connectedToId) { user.sendMessage("uptime"); } break;</code></pre>
+        <table>
+          <thead><tr><th>Command</th><th>Name</th><th>How it works</th></tr></thead>
+          <tbody>
+            <tr><td><code>!lock</code></td><td>Lock Position</td><td>Captures the Session's current position as the point it should stick to (used by <code>!pl</code>)</td></tr>
+            <tr><td><code>!2lock</code></td><td>Second Lock Position</td><td>Captures a second position — the safe spot used by <code>!atm</code> against Arrow Raid</td></tr>
+            <tr><td><code>!alock</code></td><td>Lock Aim</td><td>Captures the current aim angle as the fixed direction used by <code>!al</code></td></tr>
+            <tr><td><code>!wlock1</code> / <code>!wlock2</code></td><td>Wall Lock 1 / 2</td><td>Set the two endpoints (slow-trap positions) the Session bounces between for <code>!wb</code></td></tr>
+            <tr><td><code>!hor</code> / <code>!ver</code></td><td>Horizontal / Vertical Auto Move</td><td>Choose the axis the Session oscillates along between the two wall locks</td></tr>
+            <tr><td><code>!uptime</code></td><td>Session Uptime</td><td>Asks the Session how long it's been in the server; result shows in the Statistics tab</td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="regular-toggles">[112] Regular Commands — player/socket toggles</h2>
+        <p>
+          <em>"Tabs / Sockets only."</em> These run locally in the browser, almost always by setting a flag on
+          <code>this.scripts</code> that the main player tick loop and every <a href="multibox.html">Alt</a> read. The
+          telling detail is that several read an optional argument first — an HP threshold or a tier — before enabling:
+        </p>
+        <span class="code-label">script.js — toggles that capture an optional argument</span>
+        <pre><code class="language-javascript">case "!mah":                              // Auto Heal — optional HP%
+    if (args[1]) { this.healHealth = args[1]; }
+    this.scripts.autoheal = true;
+    break;
+case "!muth":                             // UTH — optional HP%
+    if (args[1]) { this.uthHealth = args[1]; }
+    this.scripts.uth = true;
+    break;
+case "!as":                               // Auto Spear — buy up to a tier
+    if (args[1]) { this.spearTier = args[1]; }
+    this.requiredGold = this.goldCosts[this.spearTier - 1];
+    this.scripts.autospear = true;
+    break;
+case "!xk":                               // X Key — optional weapon name
+    if (args[1]) {
+        let weapon = args[1][0].toUpperCase();
+        for (let i = 1; i &lt; args[1].length; i++) { weapon += args[1][i]; }
+        this.xKeyWeapon = weapon;
+    }
+    this.scripts.xkey = true;
+    break;</code></pre>
+        <p>
+          <code>!as</code> is a neat example of how the arg feeds the logic: setting <code>spearTier</code> immediately
+          recomputes <code>requiredGold</code> from a <code>goldCosts</code> lookup table, so the auto-spear loop knows
+          exactly how much gold each Socket must bank before it stops buying. <code>!xk</code> title-cases its argument
+          so <code>!xk bow</code> becomes the inventory key <code>"Bow"</code>. Every regular toggle:
+        </p>
+        <table>
+          <thead><tr><th>Command</th><th>Name</th><th>Flag / effect &amp; how it works</th></tr></thead>
+          <tbody>
+            <tr><td><code>!mah</code> [HP]</td><td>Auto Heal</td><td><code>scripts.autoheal=true</code>, optional <code>healHealth</code> (default 20%) — buys/equips a HealthPotion below threshold</td></tr>
+            <tr><td><code>!mapp</code></td><td>Auto Pet Potion</td><td><code>scripts.autopetpotion</code> — keeps a PetHealthPotion bought</td></tr>
+            <tr><td><code>!maph</code> [HP]</td><td>Auto Pet Heal</td><td><code>scripts.autopetheal</code>, optional <code>petHealHealth</code> (default 70%)</td></tr>
+            <tr><td><code>!mape</code></td><td>Auto Evolve Pet</td><td><code>scripts.autoevolvepets</code> — token-gated pet evolution ladder (see <a href="userscript.html#pets">Pets</a>)</td></tr>
+            <tr><td><code>!msa</code></td><td>Sell All</td><td><code>scripts.sellall</code> — sells every building</td></tr>
+            <tr><td><code>!muth</code> [HP]</td><td>UTH</td><td><code>scripts.uth</code>, optional <code>uthHealth</code> (default 30%)</td></tr>
+            <tr><td><code>!mth</code> [HP]</td><td>Tower Heal</td><td><code>scripts.towerheal</code>, optional <code>towerHealHealth</code> (default 30%)</td></tr>
+            <tr><td><code>!mat</code></td><td>Auto Timeout</td><td><code>scripts.autotimeout</code> — buys Pause/Timeout for player + Sockets</td></tr>
+            <tr><td><code>!maa</code></td><td>Auto Aim</td><td><code>scripts.autoaim</code> — player-side aimbot</td></tr>
+            <tr><td><code>!ar</code></td><td>Auto Respawn</td><td><code>scripts.autorespawn</code> — respawns dead Sockets</td></tr>
+            <tr><td><code>!af</code> [1/0] [1/0]</td><td>Auto Refiller</td><td><code>scripts.autorefiller</code> + <code>dayFiller</code>/<code>nightFiller</code> args — spawns Alts to keep the server at 40</td></tr>
+            <tr><td><code>!arc</code></td><td>Auto Reconnect</td><td><code>scripts.autoreconnect</code> — re-spawns Sockets that disconnect (<a href="multibox.html#lifecycle">Alt lifecycle</a>)</td></tr>
+            <tr><td><code>!aaj</code></td><td>Auto Alt Join</td><td><code>scripts.autoaltjoin</code> — Sockets with a base join your party (clears their bases)</td></tr>
+            <tr><td><code>!as</code> [tier]</td><td>Auto Spear</td><td><code>scripts.autospear</code> + <code>spearTier</code>/<code>requiredGold</code></td></tr>
+            <tr><td><code>!sp</code></td><td>Chat Spam</td><td><code>scripts.chatspam</code>; also relays <code>esp</code>/<code>dsp</code> to a Session if attached</td></tr>
+            <tr><td><code>!xk</code> [item]</td><td>X Key</td><td><code>scripts.xkey</code> + <code>xKeyWeapon</code> — respawn-raid loop; suppresses Auto Heal</td></tr>
+            <tr><td><code>!azs</code></td><td>Auto Shield</td><td><code>scripts.autoshield</code> — buys a Tier-1 ZombieShield</td></tr>
+            <tr><td><code>!sl</code></td><td>Score Logger</td><td><code>scripts.scorelogger</code> via <code>setScriptToggle</code> — logs top-4 score per wave</td></tr>
+            <tr><td><code>!ssl</code></td><td>1P Score Logger</td><td><code>scripts.singlescorelogger</code> — logs your own per-wave score to chat</td></tr>
+            <tr><td><code>!dps</code></td><td>Disable Popups</td><td><code>window.disablepopups</code> — suppresses the hint popups (handy under Auto Build)</td></tr>
+            <tr><td><code>!chat</code> [type]</td><td>Chat Visibility</td><td>Sets <code>chatVisibility</code> to <code>all</code>/<code>party</code>/<code>spam</code>/<code>none</code></td></tr>
+          </tbody>
+        </table>
+        <p>
+          Two special cases for AHRC and base recording bridge into other pages. <code>!pahrc [alt]</code> sets
+          <code>ahrc</code> on a specific Socket when <code>args[1]</code> resolves to one, otherwise globally; and
+          <code>!record</code>/<code>!arb</code>/<code>!aru</code>/<code>!delete</code> manage saved base layouts in
+          <code>localStorage</code> — both are dissected with full code on the
+          <a href="commands.html#record">Chat Commands</a> page.
+        </p>
+
+        <h2 id="fleet">Socket fleet control</h2>
+        <p>
+          These manage the in-browser <a href="multibox.html">Alt</a> fleet directly — spawning, closing, renaming,
+          re-indexing, and routing party/equip actions to specific Sockets via the <code>args[1]</code> lookup.
+        </p>
+        <span class="code-label">script.js — spawn, polish (re-index), close, reset</span>
+        <pre><code class="language-javascript">case "!send":                              // spawn up to 5 Alts
+    const amt = args[1] &gt; 5 ? 5 : args[1];
+    for (let i = 0; i &lt; amt; i++) { new Alt(); }
+    break;
+case "!p":                                 // "polish" — renumber Sockets 1..n
+    const alts = Object.values(sockets);
+    sockets = {};
+    for (let i = 0; i &lt; alts.length; i++) {
+        alts[i].id = i + 1;
+        sockets[i + 1] = alts[i];
+    }
+    break;
+case "!close":                             // close one Socket by id
+    const altId = msg.split(" ")[1] - "";
+    if (altId) sockets[altId].ws.send(0);
+    break;
+case "!reset":                             // close every Socket
+    for (let i in sockets) {
+        if (sockets[i].myPlayer) { sockets[i].ws.send(0); }
+    }
+    break;</code></pre>
+        <p>
+          <code>!p</code> ("Polish Alts") is worth calling out: Sockets get arbitrary incrementing ids as they're
+          created and destroyed, so after a chaotic session the ids are full of gaps. <code>!p</code> rebuilds the whole
+          <code>sockets</code> map from scratch, reassigning ids <code>1..n</code> in order — which is what makes
+          targeted commands like <code>!altjoin 3</code> or <code>!l 5</code> predictable again. Closing a Socket is
+          just <code>ws.send(0)</code> — a zero byte the game treats as a disconnect, which then triggers the Alt's own
+          <a href="multibox.html#lifecycle">onClose</a> cleanup.
+        </p>
+        <span class="code-label">script.js — per-Socket party &amp; state commands (args[1] = target Socket)</span>
+        <pre><code class="language-javascript">case "!altjoin":                           // a Socket joins you (or another Socket)
+    if (!alt) return;
+    if (alt.gs) {                          // it owns a base → confirm first
+        game.ui.components.PopupOverlay.showConfirmation(`Are you sure you want ${alt.id} to join you? It has a base.`, 10000, () => {
+            alt.sendPacket(9, { name: "JoinPartyByShareKey", partyShareKey: game.ui.playerPartyShareKey });
+        });
+    } else {
+        alt.sendPacket(9, { name: "JoinPartyByShareKey", partyShareKey: game.ui.playerPartyShareKey });
+    }
+    break;
+case "!leave":                             // a Socket leaves its party
+    if (!alt) return;
+    alt.sendPacket(9, { name: "LeaveParty" });
+    break;
+case "!l":                                 // lock a Socket's position (or all)
+    if (alt) { alt.isLocked = true; }
+    else { for (let i in sockets) if (sockets[i].myPlayer) sockets[i].isLocked = true; }
+    break;
+case "!f":                                 // freeze a Socket's movement (or all)
+    if (alt) { alt.isFrozen = true; alt.sendPacket(3, { up: 0, down: 0, left: 0, right: 0 }); }
+    else { for (let i in sockets) if (sockets[i].myPlayer) { sockets[i].isFrozen = true; sockets[i].sendPacket(3, { up:0,down:0,left:0,right:0 }); } }
+    break;</code></pre>
+        <p>
+          Note the safety rail on <code>!altjoin</code>: if the target Socket owns a gold stash (<code>alt.gs</code>),
+          Banshee pops a 10-second confirmation before joining, because joining your party would abandon/clear that
+          base. <code>isLocked</code> and <code>isFrozen</code> are the same flags the Alt's
+          <a href="multibox.html#tick-loop">tick loop</a> checks to ignore the shared cursor — which is why the manual
+          notes locked Sockets "stay locked even with the [P] Key."
+        </p>
+        <table>
+          <thead><tr><th>Command</th><th>Name</th><th>How it works</th></tr></thead>
+          <tbody>
+            <tr><td><code>!send</code> [n]</td><td>Send Alt/s</td><td>Spawns <code>min(n,5)</code> <code>new Alt()</code> instances</td></tr>
+            <tr><td><code>!r</code> [alt]</td><td>Respawn Alt/s</td><td>Sends <code>{ respawn: 1 }</code> to one Socket, or all if no id given</td></tr>
+            <tr><td><code>!respawn</code></td><td>Respawn</td><td>Respawns <em>your</em> player via <code>game.network.sendPacket(3, { respawn: 1 })</code></td></tr>
+            <tr><td><code>!an</code> [name]</td><td>Alt Name</td><td>Rewrites <code>this.altName</code> (blank if no arg) — flows into the Socket Server's opcode-5 message</td></tr>
+            <tr><td><code>!join</code> [psk/alt]</td><td>Join PSK/Alt</td><td>A 20-char arg joins that party key directly; otherwise joins the target Socket's party</td></tr>
+            <tr><td><code>!altjoin</code> [alt] [alt]</td><td>Alt Join</td><td>Target Socket joins you, or (2nd arg) joins another Socket; base-owning Sockets prompt for confirmation</td></tr>
+            <tr><td><code>!leave</code> [alt]</td><td>Leave Alt</td><td>Target Socket sends <code>LeaveParty</code></td></tr>
+            <tr><td><code>!l</code> [alt] / <code>!!l</code></td><td>Lock Alt/s</td><td>Sets <code>isLocked</code> so the Socket holds position regardless of the cursor</td></tr>
+            <tr><td><code>!f</code> [alt] / <code>!!f</code></td><td>Freeze Alt/s</td><td>Sets <code>isFrozen</code> and zeroes movement input</td></tr>
+            <tr><td><code>!b</code> [tier] / <code>!e</code> [tier]</td><td>Buy / Equip Item Tier</td><td>Buys/equips the held weapon at a tier; routes through the Session relay (<code>sendBuffer</code>) when attached, else the local socket</td></tr>
+            <tr><td><code>!1</code> … <code>!0</code></td><td>1-by-1 … 10-by-10</td><td>Set <code>nearestAltCount</code> (1–10) — how many Sockets the <kbd>.</kbd>/<kbd>&lt;</kbd> raid keys act on at once</td></tr>
+            <tr><td><code>!servers</code></td><td>Socket Server Stats</td><td>Pops a hint per Socket Server showing its reserved <code>alts</code> count</td></tr>
+            <tr><td><code>!setpswd</code> [srv] [pass]</td><td>Set Socket Server Password</td><td>Saves <code>localStorage.password</code> and relays <code>changePassword …</code> to that Socket Server</td></tr>
+            <tr><td><code>!resetpswd</code> [srv]</td><td>Reset Socket Server Password</td><td>Restores the default password and relays it</td></tr>
+          </tbody>
+        </table>
+        <span class="code-label">script.js — !b routes through the Session relay when attached</span>
+        <pre><code class="language-javascript">case "!b":
+    const bTier = parseInt(args[1]);
+    const bItem = game.ui.playerTick.weaponName;
+    if (args[1]) {
+        if (user.connectedToId) {
+            user.sendBuffer(new Uint8Array(game.network.codec.encode(9, { name: "BuyItem", itemName: bItem, tier: bTier })));
+        } else {
+            game.network.sendPacket(9, { name: "BuyItem", itemName: bItem, tier: bTier });
+        }
+    }
+    break;</code></pre>
+        <p>
+          <code>!b</code>/<code>!e</code> show the third dispatch shape cleanly: the same command does different things
+          depending on context. Attached to a Session, it encodes the RPC and ships it through
+          <a href="architecture.html#session-attach"><code>sendBuffer</code></a> (prefix byte 2) so the headless Bot
+          performs the buy; otherwise it just sends the packet on your own connection.
+        </p>
+
+        <h2 id="recon">Recon, scanning &amp; info</h2>
+        <p>
+          The last group is read-only — it mines Banshee's passive entity cache (<code>allEntities</code>), the live
+          leaderboard, the party list, and the Main Menu's Server Scanner, then echoes results into your own chat with
+          <code>game.ui.components.Chat.onMessageReceived</code> or pops a hint. Nothing here sends a game packet
+          (except the scanner movement of <code>!scanspots</code>).
+        </p>
+        <span class="code-label">script.js — !s / !ps echo Socket &amp; party stats into chat</span>
+        <pre><code class="language-javascript">case "!s":                                 // Socket stats: gold + wave per Socket
+    for (let i in sockets) {
+        if (sockets[i].myPlayer) {
+            game.ui.components.Chat.onMessageReceived({
+                displayName: `${sockets[i].id}`,
+                message: `G ${this.counter(sockets[i].myPlayer.gold)}, W ${this.counter(sockets[i].myPlayer.wave)}`,
+                uid: sockets[i].uid
+            });
+        }
+    }
+    break;
+case "!pop":                               // player + socket count, also retitles the tab
+    game.ui.components.PopupOverlay.showHint(`${this.players === 1 ? "1 player" : `${this.players} players`} | ${Object.keys(socketsByUid).length === 1 ? "1 socket" : `${Object.keys(socketsByUid).length} sockets`}`);
+    break;</code></pre>
+        <table>
+          <thead><tr><th>Command</th><th>Name</th><th>How it works</th></tr></thead>
+          <tbody>
+            <tr><td><code>!ft</code></td><td>Find Top Players</td><td>Scans <code>allEntities</code> for players, cross-refs the leaderboard for rank + base tier, echoes X/Y to chat (full code on <a href="commands.html#recon">Chat Commands</a>)</td></tr>
+            <tr><td><code>!fs</code></td><td>Find Top Stashes</td><td>Echoes every known tiered gold stash's position + party id to chat</td></tr>
+            <tr><td><code>!s</code></td><td>Socket Stats</td><td>Prints each Socket's gold &amp; wave to chat, labeled by its id</td></tr>
+            <tr><td><code>!ps</code></td><td>Party Stats</td><td>Prints each party member's wood/stone/gold/token from their entity's <code>targetTick</code></td></tr>
+            <tr><td><code>!pop</code></td><td>Player Count</td><td>Pops the player/socket count and rewrites <code>document.title</code></td></tr>
+            <tr><td><code>!sas</code> / <code>!!sas</code></td><td>Server Spots</td><td>Sets <code>window.serverspots</code>; decodes a saved spot-JSON for the current server and injects tree/stone/demon-camp entities into the world</td></tr>
+            <tr><td><code>!scanspots</code></td><td>Scan Server Spots</td><td>Registers an entity-update handler that walks the player around the map to discover spots</td></tr>
+            <tr><td><code>!am</code> / <code>!!am</code></td><td>Auto Move</td><td>Toggles the scanner's auto-walk (only once <code>!scanspots</code> armed the handler)</td></tr>
+            <tr><td><code>!stashes</code> / <code>!players</code></td><td>Scanner Data</td><td>Calls <code>scanner.getStashes</code>/<code>getPlayers</code> (the <code>ScannerAPI</code>) for the current server id</td></tr>
+          </tbody>
+        </table>
+        <span class="code-label">script.js — !sas rebuilds world spots from a saved encoding</span>
+        <pre><code class="language-javascript">case "!sas":
+    window.serverspots = true;
+    if (this.spotId !== game.options.serverId) {
+        this.spotId = game.options.serverId;
+        if (serverSpots[this.spotId]) {
+            const spots = decodeSpotJSON(serverSpots[this.spotId].spotEncoded);
+            game.world.spots = spots;
+            game.world.toInclude = toInclude;
+            for (let i in spots) {
+                game.world.createEntity(toInclude(spots[i]));
+            }
+        }
+    }
+    break;</code></pre>
+        <p>
+          <code>!sas</code> ("Server Spots") is the most involved read command: rather than querying the server, it
+          decodes a pre-recorded, compressed list of every farmable spot on the map (<code>spotEncoded</code>) and
+          manually injects those entities into the renderer — letting you see every tree, stone, and demon camp for
+          score-base and ENV planning without the game ever sending them to you.
+        </p>
+
+        <footer class="page-footer">
+          See also: <a href="commands.html">Chat Commands</a> for the dispatch internals and the <code>!record</code> /
+          wall-spam / recon deep-dives, <a href="sessions.html#commands">Session Saver</a> for the server side of the
+          <code>e</code>/<code>d</code> relay, and <a href="reference-features.html">Features Reference</a> for the
+          settings-menu equivalents of many of these toggles.
+        </footer>
+      </div>
+    </main>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="assets/nav.js"></script>
+</body>
+</html>
